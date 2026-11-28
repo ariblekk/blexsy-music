@@ -6,6 +6,28 @@ Format berkas mengikuti prinsip [Keep a Changelog](https://keepachangelog.com/id
 
 ---
 
+## [1.0.5] - 2026-11-28
+
+### Added
+
+- **Blexsy Desktop (Windows — Tauri 2 + React + Rust)**: Rilis aplikasi desktop Windows dengan tata letak 3 kolom (Sidebar Koleksi yang dapat diperkecil menjadi rail ikon 72px, Stage Utama, dan Right Dock _Sedang Diputar_ / _Antrean_), pencarian katalog Spotify, halaman Home, Search, Library, Downloads, Artist, Album, Playlist, Genre, serta Full Lyrics.
+- **Highest Native Audio Quality Streaming & Offline Downloads**: Selektor kualitas audio tertinggi (`select_best_audio_format`) tanpa transcoding WAV yang memilih format asli stereo terbaik (Opus/AAC bitrate efektif tertinggi, bebas DRC/dubbed) dengan unduhan bertahap (_chunked download_) dan akses langsung ke Explorer.
+- **Full-Bleed Profile Page**: Halaman profil layar penuh dengan banner artwork blur, avatar DiceBear `notionists`, badge `Ultra Pro Max`, edit nama tampilan inline, serta statistik real-time (_Diputar_, _Disukai_, _Playlist_).
+- **Synchronized Lyrics, Translation & Keep Awake**: Dukungan lirik tersinkronisasi (LRC & TTML per kata/baris), terjemahan otomatis ke Bahasa Indonesia, kontrol _Keep Screen Awake_, tombol _Resume autoscroll_, serta pratinjau lirik pada Right Dock.
+- **Discord Rich Presence**: Integrasi status _Listening to Blexsy_ resmi dengan Application ID bawaan (`1576252210634039306`), dukungan timestamp progres lagu, artwork HTTPS, reconnect otomatis, serta opsi override Application ID di Pengaturan.
+- **Smooth Audio Fade & Vertical Volume Popover**: Efek _cosine fade-in/fade-out_ halus saat play/pause, mute/unmute, sleep timer, hingga saat keluar aplikasi dari System Tray atau tombol tutup jendela, dilengkapi slider volume vertikal saat hover di bar pemutar bawah.
+- **Safe HTML Artist Biography (`BioHtml`)**: Dukungan render format HTML aman (`b/strong`, `i/em`, `u`, `p`, `br`, dan tautan in-app `spotify:artist:` / `spotify:album:`) pada kartu Tentang Artis, Right Dock, dan modal biografi.
+- **Unified `#8BC34A` Accent Theme**: Penyeragaman warna aksen utama Blexsy Green (`#8BC34A`) pada Desktop dan Android (termasuk migrasi otomatis dari warna bawaan lama di Android).
+
+### Fixed & Improved
+
+- **Playback Snapshot & Recent History Persistence**: Memastikan antrean terakhir, posisi detik pemutaran, dan riwayat _Diputar_ tersimpan konsisten saat perpindahan lagu, interval berkala, maupun saat keluar dari tray.
+- **Right Dock & Lyrics UX Polish**: Menghilangkan lompatan scroll pada pratinjau lirik Right Dock (`overflow-anchor: none` dan tinggi kontainer tetap), memindahkan tombol _"Tampilkan lebih banyak"_ ke bawah baris lirik, serta menonaktifkan scaling/pertumbuhan tinggi slider saat hover.
+- **Desktop Window & Packaging Hygiene**: Menambahkan batas ukuran jendela minimum (`800 × 600`), regenerasi ikon aplikasi & installer NSIS dari `public/icon.png`, serta pembaruan `.gitignore` untuk mengabaikan artefak build Node/Vite/Tauri/Rust dan untracking keystore lokal.
+- **Android Queue Policy & Player Reliability**: Penyempurnaan aturan antrean (`QueuePolicy`) dan stabilitas pemutar audio (`AndroidBlexsyAudioPlayer`) beserta penambahan pengujian unit di `BlexsyLogicTest`.
+
+---
+
 ## [1.0.4] - 2026-11-24
 
 ### Added

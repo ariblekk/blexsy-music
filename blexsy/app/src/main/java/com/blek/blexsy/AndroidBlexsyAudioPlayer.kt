@@ -179,6 +179,7 @@ class AndroidBlexsyAudioPlayer(
     // appended to a queue the user has already replaced.
     private var radioSeed: Track? = null
     private var radioSessionId: Long = 0L
+    private var radioRetryJob: Job? = null
     private var radioRetryAttempt = 0
     private var nextRadioRetryAtMs = 0L
     private var radioContinuation: String? = null
@@ -488,6 +489,7 @@ class AndroidBlexsyAudioPlayer(
 
     private fun beginContextSession() {
         radioSessionId++
+        radioRetryJob?.cancel()
         radioSeed = null
         radioContinuation = null
         seenRadioTrackIds.clear()
@@ -498,10 +500,12 @@ class AndroidBlexsyAudioPlayer(
 
     private fun beginRadioSession(seed: Track) {
         radioSessionId++
+        radioRetryJob?.cancel()
         radioSeed = seed
         radioContinuation = null
         seenRadioTrackIds.clear()
         seenRadioTrackIds.add(seed.id)
+        seed.youtubeId?.let(seenRadioTrackIds::add)
         QueuePolicy.trimSeen(seenRadioTrackIds)
         radioRetryAttempt = 0
         nextRadioRetryAtMs = 0L
@@ -927,7 +931,7 @@ class AndroidBlexsyAudioPlayer(
         if (tracks.isEmpty()) return
         val currentQueue = _queue.value
         val maxSize = if (_queueSource.value == QueueSource.RADIO) {
-            QueuePolicy.RADIO_QUEUE_TARGET
+            exoPlayer.currentMediaItemIndex.coerceAtLeast(0) + 1 + QueuePolicy.RADIO_QUEUE_TARGET
         } else {
             Int.MAX_VALUE
         }
@@ -947,7 +951,10 @@ class AndroidBlexsyAudioPlayer(
         }
 
         if (_queueSource.value == QueueSource.RADIO) {
-            added.forEach { seenRadioTrackIds.add(it.id) }
+            added.forEach {
+                seenRadioTrackIds.add(it.id)
+                it.youtubeId?.let(seenRadioTrackIds::add)
+            }
             QueuePolicy.trimSeen(seenRadioTrackIds)
         }
         _currentTrack.value?.let {
@@ -965,6 +972,12 @@ class AndroidBlexsyAudioPlayer(
         nextRadioRetryAtMs = SystemClock.elapsedRealtime() +
             QueuePolicy.radioRetryDelayMs(radioRetryAttempt)
         _radioError.value = message
+        radioRetryJob?.cancel()
+        val sessionId = radioSessionId
+        radioRetryJob = scope.launch {
+            delay(QueuePolicy.radioRetryDelayMs(radioRetryAttempt))
+            if (sessionId == radioSessionId) maybeAutoFillRadio()
+        }
     }
 
     private suspend fun fetchAndAppendRadio(seed: Track, sessionId: Long) {
@@ -974,7 +987,8 @@ class AndroidBlexsyAudioPlayer(
             if (!isCurrentRadioSession(seed, sessionId)) return
             val target = QueuePolicy.RADIO_QUEUE_TARGET
             val current = _queue.value
-            val slotsNeeded = (target - current.size).coerceAtLeast(0)
+            val remaining = current.size - (exoPlayer.currentMediaItemIndex.coerceAtLeast(0) + 1)
+            val slotsNeeded = (target - remaining).coerceAtLeast(0)
             if (slotsNeeded <= 0 && radioContinuation != null) return
 
             val videoId = seed.youtubeId?.takeIf { it.isNotBlank() && it.length == 11 }
@@ -984,25 +998,23 @@ class AndroidBlexsyAudioPlayer(
                     searchResults.firstOrNull()?.youtubeId ?: searchResults.firstOrNull()?.id
                 }
 
+            if (!isCurrentRadioSession(seed, sessionId)) return
             if (videoId == null) {
                 scheduleRadioRetry("Radio track not found.")
                 return
             }
 
             val (recommendations, nextContinuation) = InnerTubeService.getRadioTracks(videoId, radioContinuation)
-            radioContinuation = nextContinuation
-
             if (!isCurrentRadioSession(seed, sessionId)) return
+            if (recommendations.isNotEmpty() || nextContinuation != null) {
+                radioContinuation = nextContinuation
+            }
 
-            val latest = _queue.value
-            val latestIds = latest.map { it.id }.toSet()
-            val toAdd = recommendations.asSequence()
-                .filter { it.id.isNotBlank() && !latestIds.contains(it.id) }
-                .distinctBy { it.id }
-                .toList()
+            val toAdd = QueuePolicy.uniqueRadioTracks(_queue.value, recommendations, seenRadioTrackIds)
 
             if (toAdd.isNotEmpty()) {
                 appendToQueue(toAdd)
+                radioRetryJob?.cancel()
                 radioRetryAttempt = 0
                 nextRadioRetryAtMs = 0L
                 _radioError.value = null
@@ -1018,22 +1030,38 @@ class AndroidBlexsyAudioPlayer(
         } finally {
             _isRadioLoading.value = false
             isFetchingRadio.set(false)
+            if (sessionId != radioSessionId) maybeAutoFillRadio()
         }
     }
 
     override fun startRadio(seed: Track) {
-        beginRadioSession(seed)
-        val sameTrack = _currentTrack.value?.id == seed.id && exoPlayer.mediaItemCount > 0
-        val startPosition = if (sameTrack) exoPlayer.currentPosition.coerceAtLeast(0L) else 0L
-        playInternal(
-            track = seed,
-            newQueue = listOf(seed),
-            startPositionMs = startPosition,
-            source = QueueSource.RADIO,
-            seed = seed,
-            force = true
-        )
-        scope.launch { fetchAndAppendRadio(seed, radioSessionId) }
+        val current = _currentTrack.value
+        val sameTrack = current != null && QueuePolicy.sameRadioTrack(current, seed) && exoPlayer.mediaItemCount > 0
+        val effectiveSeed = if (sameTrack) current else seed
+        beginRadioSession(effectiveSeed)
+        val sessionId = radioSessionId
+        if (sameTrack) {
+            // Keep the current MediaItem and stream; only replace the upcoming queue.
+            val index = exoPlayer.currentMediaItemIndex
+            _queueSource.value = QueueSource.RADIO
+            contextTitleVal = null
+            _contextTitle.value = null
+            _queue.value = listOf(effectiveSeed)
+            if (index + 1 < exoPlayer.mediaItemCount) {
+                exoPlayer.removeMediaItems(index + 1, exoPlayer.mediaItemCount)
+            }
+            if (index > 0) exoPlayer.removeMediaItems(0, index)
+            savePlaybackState(effectiveSeed, _queue.value, exoPlayer.currentPosition, QueueSource.RADIO, effectiveSeed)
+        } else {
+            playInternal(
+                track = effectiveSeed,
+                newQueue = listOf(effectiveSeed),
+                source = QueueSource.RADIO,
+                seed = effectiveSeed,
+                force = true
+            )
+        }
+        scope.launch { fetchAndAppendRadio(effectiveSeed, sessionId) }
     }
 
     private fun maybeAutoFillRadio() {
@@ -1047,7 +1075,8 @@ class AndroidBlexsyAudioPlayer(
                     val currentTrack = _currentTrack.value ?: q.last()
                     _queueSource.value = QueueSource.RADIO
                     beginRadioSession(currentTrack)
-                    scope.launch { fetchAndAppendRadio(currentTrack, radioSessionId) }
+                    val sessionId = radioSessionId
+                    scope.launch { fetchAndAppendRadio(currentTrack, sessionId) }
                 }
             }
             return
@@ -1059,7 +1088,8 @@ class AndroidBlexsyAudioPlayer(
         if (remaining > QueuePolicy.RADIO_REFILL_THRESHOLD) return
         if (isFetchingRadio.get()) return
         if (SystemClock.elapsedRealtime() < nextRadioRetryAtMs) return
-        scope.launch { fetchAndAppendRadio(seed, radioSessionId) }
+        val sessionId = radioSessionId
+        scope.launch { fetchAndAppendRadio(seed, sessionId) }
     }
 
     private fun startTicker() {
@@ -1183,6 +1213,7 @@ class AndroidBlexsyAudioPlayer(
             savePosition(exoPlayer.currentPosition)
         }
         tickerJob?.cancel()
+        beginContextSession()
         mediaSession.release()
         exoPlayer.release()
     }

@@ -26,6 +26,21 @@ import kotlin.test.assertTrue
 
 class BlexsyLogicTest {
     @Test
+    fun radioDedupesBatchVideoAliasesAndSeenTracks() {
+        val existing = Track(id = "catalog", title = "Song", artist = "Artist", youtubeId = "abcdefghijk")
+        val alias = existing.copy(id = "alias")
+        val fresh = Track(id = "fresh", title = "Fresh", artist = "Artist")
+        val duplicateName = fresh.copy(id = "duplicate", title = " FRESH ")
+        val differentVideo = existing.copy(id = "version", youtubeId = "12345678901")
+        val result = QueuePolicy.uniqueRadioTracks(
+            listOf(existing), listOf(alias, fresh, fresh, duplicateName, differentVideo, fresh.copy(id = "seen")), setOf("seen")
+        )
+        assertEquals(listOf(fresh, differentVideo), result)
+        assertTrue(QueuePolicy.sameRadioTrack(existing, alias))
+        assertFalse(QueuePolicy.sameRadioTrack(existing, differentVideo))
+    }
+
+    @Test
     fun testTrackDurationLabel() {
         val track = Track(id = "1", title = "Test", artist = "Artist", durationMs = 195000L)
         assertEquals("3:15", track.durationLabel)

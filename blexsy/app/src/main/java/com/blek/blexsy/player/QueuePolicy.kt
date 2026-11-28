@@ -199,6 +199,29 @@ object QueuePolicy {
         return remaining <= threshold
     }
 
+    fun sameRadioTrack(a: Track, b: Track): Boolean {
+        if (a.id.isNotBlank() && a.id == b.id) return true
+        val aVideo = a.youtubeId?.takeIf { it.isNotBlank() }
+            ?: a.id.takeIf { it.matches(Regex("[\\w-]{11}")) }
+        val bVideo = b.youtubeId?.takeIf { it.isNotBlank() }
+            ?: b.id.takeIf { it.matches(Regex("[\\w-]{11}")) }
+        if (aVideo != null && bVideo != null) return aVideo == bVideo
+        return a.title.isNotBlank() && a.artist.isNotBlank() &&
+            a.title.trim().equals(b.title.trim(), ignoreCase = true) &&
+            a.artist.trim().equals(b.artist.trim(), ignoreCase = true)
+    }
+
+    fun uniqueRadioTracks(existing: List<Track>, incoming: List<Track>, seen: Set<String>): List<Track> {
+        val added = mutableListOf<Track>()
+        for (track in incoming) {
+            if (track.id.isBlank() || !track.isPlayable || track.id in seen ||
+                track.youtubeId?.let { it in seen } == true) continue
+            if ((existing.asSequence() + added.asSequence()).any { sameRadioTrack(it, track) }) continue
+            added.add(track)
+        }
+        return added
+    }
+
     /** Keep the seen-set bounded (oldest ids are evicted first). */
     fun trimSeen(seen: MutableSet<String>, maxSize: Int = MAX_SEEN_RADIO_IDS) {
         if (seen.size <= maxSize) return

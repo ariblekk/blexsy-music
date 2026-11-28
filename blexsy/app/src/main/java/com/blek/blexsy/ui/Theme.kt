@@ -55,8 +55,8 @@ enum class AppLanguage(
  * ponytail: shared preferences storage with instant Compose State updates; upgrade to DataStore if complex themes are added.
  */
 object BlexsyThemeConfig {
-    /** Blek Yellow: the brand accent every install starts on. */
-    val DefaultPrimaryColor = Color(0xFFCCF05B)
+    /** Blexsy Green (#8BC34A): the brand accent every install starts on. */
+    val DefaultPrimaryColor = Color(0xFF8BC34A)
 
     var appName by mutableStateOf("Blexsy")
     var primaryColor by mutableStateOf(DefaultPrimaryColor)
@@ -67,9 +67,12 @@ object BlexsyThemeConfig {
         val prefs = context.getSharedPreferences("blexsy_prefs", Context.MODE_PRIVATE)
         appName = prefs.getString("custom_app_name", "Blexsy")?.ifBlank { "Blexsy" } ?: "Blexsy"
         val stored = prefs.getInt("custom_primary_color", DefaultPrimaryColor.toArgb())
-        // Spotify Green was the old default and is no longer a preset, so an install still holding it
-        // moves to the brand yellow instead of keeping an accent the picker can no longer show.
-        primaryColor = if (stored == 0xFF1DB954.toInt()) DefaultPrimaryColor else Color(stored)
+        // Migrate legacy defaults (Spotify Green, Blek Yellow) that are no longer presets to the new brand primary.
+        primaryColor = if (stored == 0xFF1DB954.toInt() || stored == 0xFFCCF05B.toInt()) {
+            DefaultPrimaryColor
+        } else {
+            Color(stored)
+        }
         val savedTheme = prefs.getString("theme_mode", ThemeMode.DARK.name)
         themeMode = runCatching { ThemeMode.valueOf(savedTheme ?: ThemeMode.DARK.name) }.getOrDefault(ThemeMode.DARK)
         val savedLang = prefs.getString("app_language", AppLanguage.SYSTEM.name)

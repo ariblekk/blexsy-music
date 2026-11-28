@@ -68,3 +68,15 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# =========================================================================================
+# Desktop (Node / Vite / Tauri / Rust)
+# =========================================================================================
+
+node_modules/
+dist/
+dist-ssr/
+*.local
+.blexsy-data/
+src-tauri/target/
+src-tauri/gen/

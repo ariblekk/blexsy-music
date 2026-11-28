@@ -1078,7 +1078,7 @@ fun SettingsScreen(
 }
 
 private val PRESET_COLORS = listOf(
-    Color(0xFFCCF05B) to "Blek Yellow",
+    Color(0xFF8BC34A) to "Blexsy Green",
     Color(0xFFA238FF) to "Deezer Purple",
     Color(0xFFFA243C) to "Apple Music Red",
     Color(0xFF00E5FF) to "Tidal Cyan",
