@@ -1,4 +1,5 @@
-import { Check, Download, Heart, Loader2, Play, Radio, X } from "lucide-react";
+import { useState } from "react";
+import { Check, Download, GripVertical, Heart, Loader2, Play, Radio, X } from "lucide-react";
 import { CoverArt } from "@/components/cover-art";
 import { BioHtml } from "@/lib/bio-html";
 import type { ArtistDetail, ArtistSummary, LyricsResult, Track, TrackCredits } from "@/types";
@@ -38,6 +39,7 @@ interface RightDockProps {
   onRefreshRadio: () => void;
   onPlayQueueIndex: (index: number) => void;
   onRemoveQueueIndex: (index: number) => void;
+  onReorderQueue?: (fromIndex: number, toIndex: number) => void;
 }
 
 const PREVIEW_LINE_COUNT = 5;
@@ -98,7 +100,11 @@ export function RightDock({
   onRefreshRadio,
   onPlayQueueIndex,
   onRemoveQueueIndex,
+  onReorderQueue,
 }: RightDockProps) {
+  const [dragFromIdx, setDragFromIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+
   if (mode === "QUEUE") {
     return (
       <aside className="right-dock" aria-label="Panel Antrean">
@@ -131,13 +137,46 @@ export function RightDock({
             <div className="right-dock-queue-list">
               {queue.map((qt, idx) => {
                 const isCur = idx === queueIndex;
+                const canDrag = Boolean(onReorderQueue && queue.length > 1);
                 return (
                   <div
                     key={qt.queueEntryId || `${qt.id}-${idx}`}
-                    className={`track-tile ${isCur ? "active" : ""}`}
-                    style={{ padding: "6px 8px", gap: 10 }}
+                    className={`track-tile ${isCur ? "active" : ""} ${dragOverIdx === idx && dragFromIdx !== idx ? "is-drag-over" : ""}`}
+                    style={{ padding: "6px 8px", gap: 8 }}
+                    draggable={canDrag}
+                    onDragStart={(e) => {
+                      if (!canDrag) return;
+                      setDragFromIdx(idx);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", String(idx));
+                    }}
+                    onDragOver={(e) => {
+                      if (dragFromIdx === null || !canDrag) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dragOverIdx !== idx) setDragOverIdx(idx);
+                    }}
+                    onDrop={(e) => {
+                      if (!canDrag) return;
+                      e.preventDefault();
+                      const from = dragFromIdx ?? Number(e.dataTransfer.getData("text/plain"));
+                      setDragFromIdx(null);
+                      setDragOverIdx(null);
+                      if (Number.isInteger(from) && from !== idx) {
+                        onReorderQueue?.(from, idx);
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setDragFromIdx(null);
+                      setDragOverIdx(null);
+                    }}
                     onClick={() => onPlayQueueIndex(idx)}
                   >
+                    {canDrag && (
+                      <span className="drag-grip-icon" aria-hidden="true" title="Seret untuk urutkan">
+                        <GripVertical size={13} />
+                      </span>
+                    )}
                     <div className="track-tile-cover" style={{ width: 38, height: 38, minWidth: 38 }}>
                       {qt.image && <img src={qt.image} alt="" />}
                       <div className="track-tile-play-overlay">

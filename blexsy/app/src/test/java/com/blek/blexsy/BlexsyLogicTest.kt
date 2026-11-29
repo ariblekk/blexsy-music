@@ -1048,4 +1048,319 @@ class BlexsyLogicTest {
         assertEquals(listOf("Coldplay" to "Coldplay", "BTS" to "BTS"), multiArtistCommaOnly.artistRefs)
     }
 
+    @Test
+    fun testBlexsyAccountValidationAndHandoffRules() {
+        val okAuth = com.blek.blexsy.data.BlexsyAccountRules.validateAuthInput(
+            " ari_blexsy ",
+            "123456789012",
+            "Pixel 9"
+        )
+        assertTrue(okAuth.isSuccess)
+        assertEquals("ari_blexsy", okAuth.getOrThrow().first)
+
+        assertTrue(
+            com.blek.blexsy.data.BlexsyAccountRules.validateAuthInput("ab", "123456789012", "Phone").isFailure
+        )
+        assertTrue(
+            com.blek.blexsy.data.BlexsyAccountRules.validateAuthInput("ari_blexsy", "short", "Phone").isFailure
+        )
+
+        assertEquals(
+            "Ari Haryanto ✨",
+            com.blek.blexsy.data.BlexsyAccountRules.validateDisplayName("  Ari Haryanto ✨ ").getOrThrow()
+        )
+        assertTrue(com.blek.blexsy.data.BlexsyAccountRules.validateDisplayName("   ").isFailure)
+        assertTrue(com.blek.blexsy.data.BlexsyAccountRules.validateDisplayName("Bad\nName").isFailure)
+        assertTrue(com.blek.blexsy.data.BlexsyAccountRules.validateDisplayName("a".repeat(101)).isFailure)
+
+        val validTrack = Track(
+            id = "4cOdK2wGLETKBW3PvgPWqT",
+            title = "Never Gonna Give You Up",
+            artist = "Rick Astley",
+            album = "Whenever You Need Somebody",
+            image = "https://i.scdn.co/image/abc123",
+            durationMs = 213_000L
+        )
+        val snapObj = com.blek.blexsy.data.BlexsyAccountRules.trackToSnapshotJson(validTrack)
+        assertNotNull(snapObj)
+        val roundTrip = com.blek.blexsy.data.BlexsyAccountRules.snapshotJsonToTrack(snapObj)
+        assertNotNull(roundTrip)
+        assertEquals(validTrack.id, roundTrip.id)
+        assertEquals(validTrack.title, roundTrip.title)
+
+        val rawPlayer = Json.parseToJsonElement(
+            """
+            {
+              "device_id": "dev-pc",
+              "revision": 4,
+              "updated_at": 1700000100,
+              "server_time": 1700000110,
+              "state": {
+                "track": {
+                  "id": "4cOdK2wGLETKBW3PvgPWqT",
+                  "name": "Never Gonna Give You Up",
+                  "artists": ["Rick Astley"],
+                  "duration_ms": 213000
+                },
+                "youtube_id": "dQw4w9WgXcQ",
+                "position_ms": 40000,
+                "playing": true,
+                "queue": []
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val parsedSnap = com.blek.blexsy.data.BlexsyAccountRules.parsePlayerSnapshot(rawPlayer)
+        assertEquals("dev-pc", parsedSnap.deviceId)
+        assertEquals(4L, parsedSnap.revision)
+        assertEquals(50_000L, com.blek.blexsy.data.BlexsyAccountRules.computeSyncedPositionMs(parsedSnap))
+
+        // Exclusive playback yield & takeover decisions
+        assertEquals(
+            com.blek.blexsy.data.RemotePlaybackAction.PAUSE_YIELD,
+            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
+                myDeviceId = "dev-phone",
+                isLocallyPlaying = true,
+                prevSnapshot = parsedSnap.copy(deviceId = "dev-phone", revision = 3L),
+                nextSnapshot = parsedSnap,
+                lastPushedRevision = 3L
+            )
+        )
+        assertEquals(
+            com.blek.blexsy.data.RemotePlaybackAction.TAKEOVER_PLAY,
+            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
+                myDeviceId = "dev-phone",
+                isLocallyPlaying = false,
+                prevSnapshot = parsedSnap,
+                nextSnapshot = parsedSnap.copy(deviceId = "dev-phone", revision = 5L),
+                lastPushedRevision = 2L
+            )
+        )
+        assertEquals(
+            com.blek.blexsy.data.RemotePlaybackAction.NONE,
+            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
+                myDeviceId = "dev-phone",
+                isLocallyPlaying = true,
+                prevSnapshot = parsedSnap,
+                nextSnapshot = parsedSnap,
+                lastPushedRevision = 4L
+            )
+        )
+
+        // Library merge keeps local pl-* playlists while prepending cloud playlists
+        val repo = com.blek.blexsy.data.LibraryRepository()
+        val localPl = repo.createPlaylist("Local Only")
+        val cloudPl = com.blek.blexsy.model.Playlist(id = "cloud-uuid-1", name = "Cloud Mix", tracks = listOf(validTrack))
+        repo.mergeBlexsyAccountSync(listOf(cloudPl), listOf(validTrack))
+        assertEquals(listOf("cloud-uuid-1", localPl.id), repo.playlists.value.map { it.id })
+        assertEquals(listOf(validTrack.id), repo.recentTracks.value.map { it.id })
+
+        // Local follow artist & save album work without SpotifyAuthManager
+        val artist = com.blek.blexsy.model.ArtistSummary(id = "ar-1", name = "Rick Astley")
+        repo.toggleFollowArtist(artist)
+        assertEquals(listOf("ar-1"), repo.followedArtists.value.map { it.id })
+        repo.toggleFollowArtist(artist)
+        assertTrue(repo.followedArtists.value.isEmpty())
+
+        val album = com.blek.blexsy.model.AlbumSummary(id = "al-1", name = "Whenever You Need Somebody")
+        repo.toggleSaveAlbum(album)
+        assertEquals(listOf("al-1"), repo.savedAlbums.value.map { it.id })
+        repo.toggleSaveAlbum(album)
+        assertTrue(repo.savedAlbums.value.isEmpty())
+    }
+
+    @Test
+    fun testBlexsyAccountV2Features() {
+        val rules = com.blek.blexsy.data.BlexsyAccountRules
+
+        // YouTube 11-char track snapshot round-trip
+        val ytTrack = Track(
+            id = "dQw4w9WgXcQ",
+            title = "Rick Roll Live",
+            artist = "Rick Astley",
+            durationMs = 213_000L
+        )
+        assertEquals("youtube", rules.detectTrackSource(ytTrack.id))
+        val ytSnap = rules.trackToSnapshotJson(ytTrack)
+        assertNotNull(ytSnap)
+        assertEquals("youtube", ytSnap["source"]?.jsonPrimitive?.content)
+        val ytBack = rules.snapshotJsonToTrack(ytSnap)
+        assertNotNull(ytBack)
+        assertEquals("dQw4w9WgXcQ", ytBack.youtubeId)
+
+        // Spotify album snapshot round-trip (22-char only)
+        val validAlbum = com.blek.blexsy.model.AlbumSummary(
+            id = "6eUW0wxWtzkFdaEFsTJto6",
+            name = "Whenever You Need Somebody",
+            artist = "Rick Astley",
+            image = "https://i.scdn.co/image/abc123",
+            year = "1987"
+        )
+        val albSnap = rules.albumToSnapshotJson(validAlbum)
+        assertNotNull(albSnap)
+        val albBack = rules.snapshotJsonToAlbum(albSnap)
+        assertNotNull(albBack)
+        assertEquals(validAlbum.id, albBack.id)
+        assertEquals("1987", albBack.year)
+        assertNull(rules.albumToSnapshotJson(validAlbum.copy(id = "bad-id")))
+
+        // Avatar MIME detection & URL resolution
+        assertEquals("image/png", rules.detectAvatarMime(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0, 0, 0, 0)).getOrNull())
+        assertEquals("image/jpeg", rules.detectAvatarMime(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0)).getOrNull())
+        assertEquals("image/webp", rules.detectAvatarMime("RIFF1234WEBP".toByteArray()).getOrNull())
+        assertTrue(rules.detectAvatarMime("not-an-image".toByteArray()).isFailure)
+
+        val sessWithCustom = com.blek.blexsy.data.BlexsyAccountSession(
+            token = "tok",
+            deviceId = "d1",
+            deviceName = "Pixel",
+            username = "ari",
+            name = "Ari",
+            avatarUrl = "https://blexsy.blek.my.id/v1/avatars/u1",
+            avatarSeed = "cool-seed"
+        )
+        assertEquals("https://blexsy.blek.my.id/v1/avatars/u1", rules.resolveAvatarUrl(sessWithCustom, "Fallback"))
+        assertTrue(rules.resolveAvatarUrl(sessWithCustom.copy(avatarUrl = null), "Fallback").contains("seed=cool-seed"))
+
+        // Stats & remote command parsing
+        val statsJson = Json.parseToJsonElement(
+            """
+            {
+              "total_plays": 42,
+              "top_tracks": [
+                {
+                  "track": { "id": "dQw4w9WgXcQ", "source": "youtube", "name": "Rick Roll Live", "artists": ["Rick Astley"] },
+                  "play_count": 15,
+                  "last_played": 1700000100
+                }
+              ],
+              "top_artists": [{ "name": "Rick Astley", "play_count": 20 }]
+            }
+            """.trimIndent()
+        ).jsonObject
+        val parsedStats = rules.parseStats(statsJson)
+        assertEquals(42, parsedStats.totalPlays)
+        assertEquals(1, parsedStats.topTracks.size)
+        assertEquals(15, parsedStats.topTracks[0].playCount)
+        assertEquals("Rick Astley", parsedStats.topArtists[0].name)
+
+        val cmdsJson = Json.parseToJsonElement(
+            """
+            [
+              { "id": "c1", "command": { "type": "seek", "value": 45000 }, "revision": 7, "created_at": 1700000200 },
+              { "id": "c2", "command": { "type": "repeat", "value": "track" }, "revision": 8, "created_at": 1700000201 }
+            ]
+            """.trimIndent()
+        ).jsonArray
+        val cmds = rules.parseRemoteCommands(cmdsJson)
+        assertEquals(2, cmds.size)
+        assertEquals("seek", cmds[0].commandType)
+        assertEquals(45000L, cmds[0].value?.jsonPrimitive?.content?.toLong())
+        assertEquals("track", cmds[1].value?.jsonPrimitive?.content)
+
+        // Extended player snapshot (volume / shuffle / repeat)
+        val extPlayer = Json.parseToJsonElement(
+            """
+            {
+              "device_id": "dev-1",
+              "revision": 9,
+              "updated_at": 1700000300,
+              "server_time": 1700000305,
+              "state": {
+                "track": { "id": "dQw4w9WgXcQ", "source": "youtube", "name": "Rick Roll Live", "artists": ["Rick Astley"] },
+                "youtube_id": "dQw4w9WgXcQ",
+                "position_ms": 12000,
+                "playing": true,
+                "queue": [],
+                "volume": 0.75,
+                "shuffle": true,
+                "repeat": "context"
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val snap = rules.parsePlayerSnapshot(extPlayer)
+        assertEquals(0.75, snap.state?.volume)
+        assertEquals(true, snap.state?.shuffle)
+        assertEquals("context", snap.state?.repeat)
+
+        // LibraryRepository merge (favorites, albums, stats) & playlist edit/reorder
+        val repo = com.blek.blexsy.data.LibraryRepository()
+        val pl = repo.createPlaylist("Mix", listOf(ytTrack, Track(id = "4cOdK2wGLETKBW3PvgPWqT", title = "Second", artist = "A")))
+        repo.updatePlaylist(pl.id, name = "Renamed Mix", description = "Late night", image = "https://i.scdn.co/image/xyz")
+        val edited = repo.playlists.value.first { it.id == pl.id }
+        assertEquals("Renamed Mix", edited.name)
+        assertEquals("Late night", edited.description)
+        assertEquals("https://i.scdn.co/image/xyz", edited.image)
+
+        repo.reorderPlaylistTracks(pl.id, 0, 1)
+        assertEquals(listOf("4cOdK2wGLETKBW3PvgPWqT", "dQw4w9WgXcQ"), repo.playlists.value.first { it.id == pl.id }.tracks.map { it.id })
+
+        repo.mergeBlexsyAccountSync(
+            cloudPlaylists = emptyList(),
+            cloudHistory = emptyList(),
+            cloudFavorites = listOf(ytTrack),
+            cloudAlbums = listOf(validAlbum),
+            cloudStats = parsedStats
+        )
+        assertEquals(listOf("dQw4w9WgXcQ"), repo.favorites.value.map { it.id })
+        assertEquals(listOf(validAlbum.id), repo.savedAlbums.value.map { it.id })
+        assertEquals(15, repo.playCounts.value["dQw4w9WgXcQ"])
+    }
+
+    @Test
+    fun `app update checker compares github release tags and selects apk asset safely`() {
+        val checker = com.blek.blexsy.data.AppUpdateChecker
+        assertTrue(checker.isNewerVersion("1.0.6", "1.0.7"))
+        assertTrue(checker.isNewerVersion("1.0.6", "v1.0.10"))
+        assertTrue(checker.isNewerVersion("1.0.6-beta.1", "1.0.6"))
+        assertFalse(checker.isNewerVersion("1.0.6", "1.0.6"))
+        assertFalse(checker.isNewerVersion("1.0.6", "1.0.5"))
+        assertFalse(checker.isNewerVersion("1.0.6", "1.0.6-rc.1"))
+
+        val releaseJson = """
+            {
+              "tag_name": "v1.0.7",
+              "name": "Blexsy 1.0.7",
+              "html_url": "https://github.com/ariblekk/blexsy-music/releases/tag/v1.0.7",
+              "body": "Fitur cek update otomatis",
+              "published_at": "2026-11-29T00:00:00Z",
+              "assets": [
+                {
+                  "name": "Blexsy_1.0.7_x64-setup.exe",
+                  "browser_download_url": "https://github.com/ariblekk/blexsy-music/releases/download/v1.0.7/Blexsy_1.0.7_x64-setup.exe"
+                },
+                {
+                  "name": "blexsy-1.0.7-universal.apk",
+                  "browser_download_url": "https://github.com/ariblekk/blexsy-music/releases/download/v1.0.7/blexsy-1.0.7-universal.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = checker.parseGithubRelease("1.0.6", releaseJson)
+        assertTrue(info.hasUpdate)
+        assertEquals("1.0.7", info.latestVersion)
+        assertTrue(info.downloadUrl.endsWith(".apk"))
+        assertEquals("https://github.com/ariblekk/blexsy-music/releases/tag/v1.0.7", info.releaseUrl)
+        assertNull(checker.validateGithubReleaseUrl("https://evil.example/blexsy.apk"))
+    }
+
+    @Test
+    fun `remote command payload uses top-level type and value for spotifree-rs`() {
+        val pauseBody = com.blek.blexsy.data.BlexsyAccountRules.buildPlayerCommandBody(7L, "pause")
+        assertEquals("7", pauseBody["revision"]?.jsonPrimitive?.content)
+        assertEquals("pause", pauseBody["type"]?.jsonPrimitive?.content)
+        assertNull(pauseBody["command"])
+        assertNull(pauseBody["value"])
+
+        val seekBody = com.blek.blexsy.data.BlexsyAccountRules.buildPlayerCommandBody(
+            revision = 8L,
+            commandType = "seek",
+            value = kotlinx.serialization.json.JsonPrimitive(12_000L)
+        )
+        assertEquals("seek", seekBody["type"]?.jsonPrimitive?.content)
+        assertEquals("12000", seekBody["value"]?.jsonPrimitive?.content)
+        assertNull(seekBody["command"])
+    }
+
 }

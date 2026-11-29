@@ -64,6 +64,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.blek.blexsy.data.BlexsyAccountManager
 import com.blek.blexsy.player.BlexsyAudioPlayer
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -84,6 +85,13 @@ fun MiniPlayer(
     val dominantColor = gradPrimary
     val isPlaying by player.isPlaying.collectAsState()
     val isBuffering by player.isBuffering.collectAsState()
+    val accountSession by BlexsyAccountManager.session.collectAsState()
+    val remotePlayer by BlexsyAccountManager.remotePlayer.collectAsState()
+    val openDeviceConnect = LocalOpenDeviceConnect.current
+    val isRemoteActive = accountSession != null &&
+        remotePlayer?.state != null &&
+        remotePlayer?.deviceId != null &&
+        remotePlayer?.deviceId != accountSession?.deviceId
     val pos by player.positionMs.collectAsState()
     val dur by player.durationMs.collectAsState()
     val haptic = rememberBlexsyHaptic()
@@ -310,6 +318,23 @@ fun MiniPlayer(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                            }
+                        }
+
+                        if (openDeviceConnect != null) {
+                            IconButton(
+                                onClick = {
+                                    haptic.click()
+                                    openDeviceConnect()
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = IcMonitorSpeaker,
+                                    contentDescription = "Hubungkan ke perangkat",
+                                    tint = if (isRemoteActive) BlexsyColors.Primary else BlexsyColors.TextSecondary,
+                                    modifier = Modifier.size(19.dp)
+                                )
                             }
                         }
 

@@ -150,7 +150,8 @@ assert.deepEqual(artistsOf({ artist: "Artis A, Artis B", artistIds: [] }), [
   { id: "Artis B", name: "Artis B" },
 ]);
 assert(app.includes('showFullLyrics || activeTab !== "search"'), "Search input must exit full lyrics view");
-assert(!app.includes("MiniPlayer") && !app.includes("set_mini_player_mode"), "Mini player must be removed");
+assert(app.includes("MiniPlayer") && app.includes("set_mini_player_mode"), "Mini player mode must be wired");
+assert(app.includes("set_tray_tooltip") && app.includes("prefetchTrackStream"), "Tray tooltip and stream prefetch must be wired");
 
 // Lyrics credit sits at the bottom inside .lyrics-scroll (not sticky above it)
 {
@@ -256,5 +257,46 @@ assert(/@media\s*\(max-width:\s*1120px\)\s*\{[^}]*\.library-sidebar\s*\{[^}]*wid
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
+}
+{
+  const { DeviceConnectPopover } = load("../src/components/device-connect-popover.tsx", []);
+  let transferred = null;
+  let resumed = false;
+  let sentCmd = null;
+  const tree = DeviceConnectPopover({
+    anchor: "bottom",
+    session: { userId: "u1", username: "ari", name: "Ari", createdAt: 0, deviceId: "dev-pc", deviceName: "Blexsy PC", expiresAt: 0 },
+    devices: [
+      { id: "dev-pc", name: "Blexsy PC", lastSeen: 1000, online: true },
+      { id: "dev-phone", name: "Galaxy S24", lastSeen: 1000, online: true },
+    ],
+    player: {
+      deviceId: "dev-phone",
+      revision: 5,
+      updatedAt: 1000,
+      serverTime: 1005,
+      conflict: false,
+      state: { track: { id: "t1", title: "Song", artist: "Artist", album: "" }, youtubeId: "dQw4w9WgXcQ", positionMs: 0, playing: true, queue: [] },
+    },
+    isLocallyPlaying: false,
+    onRefresh() {},
+    onTransfer: (id) => { transferred = id; },
+    onResumeHere: () => { resumed = true; },
+    onSendCommand: (c) => { sentCmd = c; },
+    onOpenAccount() {},
+    onClose() {},
+  });
+  const all = nodes(tree);
+  assert(all.some((n) => n.props?.children === "Galaxy S24"), "Active remote device must appear as current device");
+  const pauseBtn = all.find((n) => n.props?.["aria-label"] === "Jeda perangkat aktif");
+  assert(pauseBtn, "Remote pause button must appear when another device is playing");
+  pauseBtn.props.onClick();
+  assert.equal(sentCmd, "pause");
+  const selfBtn = all.find((n) => n.props?.className === "device-connect-item");
+  assert(selfBtn, "Other device row must appear");
+  selfBtn.props.onClick();
+  assert.equal(resumed, true);
+  assert.equal(transferred, null);
+  assert(app.includes("DeviceConnectPopover") && app.includes("MonitorSpeaker"), "App must wire DeviceConnectPopover in navbar & player bar");
 }
 console.log("Full Lyrics, RightDock sticky tabs, and extracted player checks passed");

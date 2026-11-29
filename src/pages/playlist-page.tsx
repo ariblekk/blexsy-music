@@ -1,4 +1,5 @@
-import { Heart, Play, Shuffle } from "lucide-react";
+import { useState } from "react";
+import { ArrowDown, ArrowUp, Check, Heart, Pencil, Play, Shuffle, X } from "lucide-react";
 import { formatTime } from "@/lib/format-time";
 import type { Track, ScreenRoute, TrackContextMenu, PlaylistDetail } from "@/types";
 
@@ -10,6 +11,15 @@ interface PlaylistPageProps {
   playTrack: (track: Track, contextList?: Track[], title?: string | null) => void;
   setContextMenu: (menu: TrackContextMenu) => void;
   onArtistClick?: (track: Track) => void;
+  onUpdatePlaylist?: (
+    playlistId: string,
+    patch: { name?: string; description?: string; image?: string | null }
+  ) => Promise<void> | void;
+  onReorderPlaylistTracks?: (
+    playlistId: string,
+    fromIndex: number,
+    toIndex: number
+  ) => Promise<void> | void;
 }
 
 function shuffleTracks(tracks: Track[]): Track[] {
@@ -37,6 +47,8 @@ export function PlaylistPage({
   playTrack,
   setContextMenu,
   onArtistClick,
+  onUpdatePlaylist,
+  onReorderPlaylistTracks,
 }: PlaylistPageProps) {
   const isLocal = currentRoute.isLocal;
   const plTitle = isLocal
@@ -48,9 +60,20 @@ export function PlaylistPage({
   const plCover = isLocal
     ? currentRoute.playlist.coverImage || plTracks[0]?.image
     : playlistDetail?.image || currentRoute.playlist.coverImage;
-  const plDescription = !isLocal ? playlistDetail?.description : null;
-  const plOwner = !isLocal ? playlistDetail?.owner : "Playlist Lokal";
+  const plDescription = isLocal
+    ? currentRoute.playlist.description || null
+    : playlistDetail?.description || null;
+  const plOwner = !isLocal ? playlistDetail?.owner : currentRoute.playlist.author || "Playlist Lokal";
   const isLikedPlaylist = isLocal && currentRoute.playlist.id === "liked_bangers";
+  const canEditPlaylist = isLocal && !isLikedPlaylist;
+
+  const [isEditingMeta, setIsEditingMeta] = useState(false);
+  const [editName, setEditName] = useState(plTitle);
+  const [editDesc, setEditDesc] = useState(plDescription || "");
+  const [editImage, setEditImage] = useState(currentRoute.playlist.coverImage || "");
+  const [isSavingMeta, setIsSavingMeta] = useState(false);
+  const [dragFromIdx, setDragFromIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
   if (!isLocal && isLoadingDetail && !playlistDetail) {
     return (
@@ -61,6 +84,29 @@ export function PlaylistPage({
   }
 
   const totalDuration = formatTotalDuration(plTracks);
+
+  const openEditMeta = () => {
+    setEditName(plTitle);
+    setEditDesc(plDescription || "");
+    setEditImage(currentRoute.playlist.coverImage || "");
+    setIsEditingMeta(true);
+  };
+
+  const saveEditMeta = async () => {
+    const cleanName = editName.trim();
+    if (!cleanName || !onUpdatePlaylist) return;
+    setIsSavingMeta(true);
+    try {
+      await onUpdatePlaylist(currentRoute.playlist.id, {
+        name: cleanName,
+        description: editDesc.trim(),
+        image: editImage.trim() ? editImage.trim() : null,
+      });
+      setIsEditingMeta(false);
+    } finally {
+      setIsSavingMeta(false);
+    }
+  };
 
   return (
     <div className="collection-page">
@@ -97,37 +143,127 @@ export function PlaylistPage({
         </div>
       </section>
 
-      {plTracks.length > 0 && (
+      {isEditingMeta && canEditPlaylist && (
+        <div className="playlist-edit-bar">
+          <input
+            type="text"
+            value={editName}
+            onChange={(e) => setEditName(e.target.value)}
+            placeholder="Nama playlist"
+            maxLength={200}
+            className="playlist-edit-input"
+          />
+          <input
+            type="text"
+            value={editDesc}
+            onChange={(e) => setEditDesc(e.target.value)}
+            placeholder="Deskripsi (opsional)"
+            maxLength={400}
+            className="playlist-edit-input"
+          />
+          <input
+            type="url"
+            value={editImage}
+            onChange={(e) => setEditImage(e.target.value)}
+            placeholder="URL gambar sampul HTTPS (kosongkan untuk hapus)"
+            className="playlist-edit-input"
+          />
+          <div className="playlist-edit-actions">
+            <button
+              type="button"
+              className="profile-account-btn primary"
+              onClick={saveEditMeta}
+              disabled={isSavingMeta || !editName.trim()}
+            >
+              <Check size={14} />
+              <span>{isSavingMeta ? "Menyimpan..." : "Simpan"}</span>
+            </button>
+            <button
+              type="button"
+              className="profile-account-btn"
+              onClick={() => setIsEditingMeta(false)}
+            >
+              <X size={14} />
+              <span>Batal</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {(plTracks.length > 0 || (canEditPlaylist && onUpdatePlaylist)) && (
         <div className="artist-action-bar">
-          <button
-            className="artist-play-btn"
-            title={`Putar ${plTitle}`}
-            aria-label={`Putar ${plTitle}`}
-            onClick={() => playTrack(plTracks[0], plTracks, plTitle)}
-          >
-            <Play size={22} fill="currentColor" style={{ marginLeft: 2 }} />
-          </button>
-          <button
-            className="artist-shuffle-btn"
-            title="Putar Acak"
-            aria-label="Putar Acak"
-            onClick={() => {
-              const shuffled = shuffleTracks(plTracks);
-              if (shuffled.length > 0) playTrack(shuffled[0], shuffled, `${plTitle} • Acak`);
-            }}
-          >
-            <Shuffle size={18} />
-          </button>
+          {plTracks.length > 0 && (
+            <>
+              <button
+                className="artist-play-btn"
+                title={`Putar ${plTitle}`}
+                aria-label={`Putar ${plTitle}`}
+                onClick={() => playTrack(plTracks[0], plTracks, plTitle)}
+              >
+                <Play size={22} fill="currentColor" style={{ marginLeft: 2 }} />
+              </button>
+              <button
+                className="artist-shuffle-btn"
+                title="Putar Acak"
+                aria-label="Putar Acak"
+                onClick={() => {
+                  const shuffled = shuffleTracks(plTracks);
+                  if (shuffled.length > 0) playTrack(shuffled[0], shuffled, `${plTitle} • Acak`);
+                }}
+              >
+                <Shuffle size={18} />
+              </button>
+            </>
+          )}
+          {canEditPlaylist && onUpdatePlaylist && (
+            <button
+              type="button"
+              className="artist-shuffle-btn"
+              title="Edit metadata playlist"
+              aria-label="Edit metadata playlist"
+              onClick={openEditMeta}
+            >
+              <Pencil size={16} />
+            </button>
+          )}
         </div>
       )}
 
       <div className="artist-track-list">
         {plTracks.map((t, idx) => {
           const isPlayingThis = currentTrack?.id === t.id;
+          const canDrag = Boolean(canEditPlaylist && onReorderPlaylistTracks && plTracks.length > 1);
           return (
             <div
               key={`${t.id}-${idx}`}
-              className={`track-tile artist-track-row ${isPlayingThis ? "active" : ""}`}
+              className={`track-tile artist-track-row ${isPlayingThis ? "active" : ""} ${dragOverIdx === idx && dragFromIdx !== idx ? "is-drag-over" : ""}`}
+              draggable={canDrag}
+              onDragStart={(e) => {
+                if (!canDrag) return;
+                setDragFromIdx(idx);
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", String(idx));
+              }}
+              onDragOver={(e) => {
+                if (dragFromIdx === null || !canDrag) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                if (dragOverIdx !== idx) setDragOverIdx(idx);
+              }}
+              onDrop={(e) => {
+                if (!canDrag) return;
+                e.preventDefault();
+                const from = dragFromIdx ?? Number(e.dataTransfer.getData("text/plain"));
+                setDragFromIdx(null);
+                setDragOverIdx(null);
+                if (Number.isInteger(from) && from !== idx) {
+                  onReorderPlaylistTracks?.(currentRoute.playlist.id, from, idx);
+                }
+              }}
+              onDragEnd={() => {
+                setDragFromIdx(null);
+                setDragOverIdx(null);
+              }}
               onClick={() => playTrack(t, plTracks, plTitle)}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -179,6 +315,30 @@ export function PlaylistPage({
                   )}
                 </div>
               </div>
+              {canEditPlaylist && onReorderPlaylistTracks && plTracks.length > 1 && (
+                <div className="playlist-reorder-btns" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Pindah ke atas"
+                    aria-label="Pindah ke atas"
+                    disabled={idx === 0}
+                    onClick={() => onReorderPlaylistTracks(currentRoute.playlist.id, idx, idx - 1)}
+                  >
+                    <ArrowUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Pindah ke bawah"
+                    aria-label="Pindah ke bawah"
+                    disabled={idx === plTracks.length - 1}
+                    onClick={() => onReorderPlaylistTracks(currentRoute.playlist.id, idx, idx + 1)}
+                  >
+                    <ArrowDown size={13} />
+                  </button>
+                </div>
+              )}
               <span className="mono" style={{ fontSize: 12, color: "var(--text-tertiary)" }}>
                 {formatTime(t.durationMs || 0)}
               </span>

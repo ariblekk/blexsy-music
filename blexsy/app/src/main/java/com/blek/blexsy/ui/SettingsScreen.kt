@@ -5,6 +5,7 @@ import androidx.compose.ui.res.stringResource
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,6 +33,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.blek.blexsy.BuildConfig
+import com.blek.blexsy.data.AppUpdateChecker
+import com.blek.blexsy.data.AppUpdateInfo
 import com.blek.blexsy.data.AudioCacheManager
 import com.blek.blexsy.data.ContributorsService
 import com.blek.blexsy.eq.BlexsyEqualizer
@@ -91,6 +94,10 @@ fun SettingsScreen(
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showCrossfadeDialog by remember { mutableStateOf(false) }
     var showAboutSheet by remember { mutableStateOf(false) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var updateError by remember { mutableStateOf<String?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -337,6 +344,51 @@ fun SettingsScreen(
                         onCheckedChange = {
                             keepAwakeLyrics = it
                             prefs.edit().putBoolean("pref_keep_screen_awake", it).apply()
+                        }
+                    )
+                }
+            }
+
+            // App Updates
+            item {
+                SettingsGroup(title = "Pembaruan") {
+                    val updateSubtitle = when {
+                        isCheckingUpdate -> "Mengecek GitHub Releases..."
+                        updateError != null -> updateError!!
+                        updateInfo?.hasUpdate == true -> "Versi baru v${updateInfo!!.latestVersion} tersedia!"
+                        updateInfo != null -> "Sudah versi terbaru (v${BuildConfig.VERSION_NAME})"
+                        else -> "Versi saat ini v${BuildConfig.VERSION_NAME} • GitHub Releases"
+                    }
+                    SettingsActionRow(
+                        title = "Cek Pembaruan Aplikasi",
+                        subtitle = updateSubtitle,
+                        icon = IcRefresh,
+                        tint = if (updateInfo?.hasUpdate == true) BlexsyColors.Primary else BlexsyColors.TextPrimary,
+                        onClick = {
+                            if (isCheckingUpdate) return@SettingsActionRow
+                            isCheckingUpdate = true
+                            updateError = null
+                            scope.launch {
+                                AppUpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+                                    .onSuccess { info ->
+                                        updateInfo = info
+                                        if (info.hasUpdate) {
+                                            showUpdateDialog = true
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                "Blexsy sudah versi terbaru (v${info.currentVersion})",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                    .onFailure { err ->
+                                        val msg = err.message ?: "Gagal mengecek pembaruan"
+                                        updateError = msg
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                isCheckingUpdate = false
+                            }
                         }
                     )
                 }
@@ -1075,6 +1127,90 @@ fun SettingsScreen(
             }
         }
     }
+
+    if (showUpdateDialog && updateInfo != null) {
+        AppUpdateAvailableDialog(
+            info = updateInfo!!,
+            onDismiss = { showUpdateDialog = false }
+        )
+    }
+}
+
+@Composable
+fun AppUpdateAvailableDialog(
+    info: AppUpdateInfo,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val openSafeUrl: (String) -> Unit = { raw ->
+        val safe = AppUpdateChecker.validateGithubReleaseUrl(raw)
+        if (safe != null) {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safe)))
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BlexsyColors.SurfaceContainerHigh,
+        shape = RoundedCornerShape(16.dp),
+        title = {
+            Text(
+                text = "Update Blexsy v${info.latestVersion}",
+                style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
+                color = BlexsyColors.TextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Versi saat ini v${info.currentVersion}. Rilis baru tersedia di GitHub Releases.",
+                    style = BlexsyTypography.Caption,
+                    color = BlexsyColors.TextSecondary
+                )
+                if (info.notes.isNotBlank()) {
+                    Text(
+                        text = info.notes.take(400),
+                        style = BlexsyTypography.Body.copy(fontSize = 13.sp),
+                        color = BlexsyColors.TextPrimary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (info.releaseUrl != info.downloadUrl) {
+                    TextButton(onClick = { openSafeUrl(info.releaseUrl) }) {
+                        Text("Rilis", color = BlexsyColors.Primary)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Nanti", color = BlexsyColors.TextSecondary)
+                }
+                Button(
+                    onClick = {
+                        openSafeUrl(info.downloadUrl)
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BlexsyColors.Primary,
+                        contentColor = Color(0xFF0B0B0D)
+                    ),
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = "Unduh Update",
+                        style = BlexsyTypography.Caption.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+            }
+        }
+    )
 }
 
 private val PRESET_COLORS = listOf(

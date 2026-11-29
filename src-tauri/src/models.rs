@@ -339,6 +339,12 @@ pub struct DesktopSettings {
     pub player_volume: f32,
     #[serde(default = "default_true")]
     pub audio_normalization: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default = "default_eq_preset")]
+    pub eq_preset: String,
+    #[serde(default = "default_eq_bands")]
+    pub eq_bands: Vec<f32>,
     #[serde(default = "default_true")]
     pub autoplay_enabled: bool,
     #[serde(default = "default_win_w")]
@@ -356,6 +362,12 @@ pub struct DesktopSettings {
 fn default_volume() -> f32 {
     0.8
 }
+fn default_eq_preset() -> String {
+    "Flat".to_string()
+}
+fn default_eq_bands() -> Vec<f32> {
+    vec![0.0; 10]
+}
 fn default_win_w() -> i32 {
     1240
 }
@@ -372,6 +384,9 @@ impl Default for DesktopSettings {
             discord_client_id: String::new(),
             player_volume: 0.8,
             audio_normalization: true,
+            eq_enabled: false,
+            eq_preset: default_eq_preset(),
+            eq_bands: default_eq_bands(),
             autoplay_enabled: true,
             window_width_dp: 1240,
             window_height_dp: 800,
@@ -407,6 +422,139 @@ pub struct PlaybackSnapshot {
     pub last_radio_seed: Option<Track>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSessionView {
+    pub user_id: String,
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub avatar_seed: Option<String>,
+    pub created_at: i64,
+    pub device_id: String,
+    pub device_name: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountTopTrack {
+    pub track: Track,
+    pub play_count: i64,
+    pub last_played: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountTopArtist {
+    pub name: String,
+    pub play_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountStats {
+    pub total_plays: i64,
+    #[serde(default)]
+    pub top_tracks: Vec<AccountTopTrack>,
+    #[serde(default)]
+    pub top_artists: Vec<AccountTopArtist>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSyncPayload {
+    pub playlists: Vec<Playlist>,
+    pub history: Vec<Track>,
+    #[serde(default)]
+    pub favorites: Vec<Track>,
+    #[serde(default)]
+    pub saved_albums: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub stats: Option<AccountStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDevice {
+    pub id: String,
+    pub name: String,
+    pub last_seen: i64,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPlayerState {
+    pub track: Track,
+    pub youtube_id: String,
+    pub position_ms: i64,
+    pub playing: bool,
+    pub queue: Vec<Track>,
+    #[serde(default = "default_player_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default = "default_repeat_off")]
+    pub repeat: String,
+}
+
+fn default_player_volume() -> f64 {
+    1.0
+}
+
+fn default_repeat_off() -> String {
+    "off".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPlayerSnapshot {
+    pub device_id: Option<String>,
+    pub revision: i64,
+    pub state: Option<AccountPlayerState>,
+    pub updated_at: i64,
+    pub server_time: i64,
+    #[serde(default)]
+    pub conflict: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRemoteCommand {
+    pub id: String,
+    pub command_type: String,
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+    pub revision: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSseEvent {
+    pub event: String,
+    pub player: Option<AccountPlayerSnapshot>,
+    #[serde(default)]
+    pub commands: Vec<AccountRemoteCommand>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub release_url: String,
+    pub download_url: String,
+    pub notes: String,
+    pub published_at: String,
+}
+
 fn default_context_source() -> String {
     "CONTEXT".to_string()
 }
@@ -419,6 +567,9 @@ mod radio_settings_tests {
     fn legacy_settings_and_snapshot_remain_readable() {
         let settings: DesktopSettings = serde_json::from_str("{}").unwrap();
         assert!(settings.autoplay_enabled);
+        assert!(!settings.eq_enabled);
+        assert_eq!(settings.eq_preset, "Flat");
+        assert_eq!(settings.eq_bands.len(), 10);
         let disabled: DesktopSettings = serde_json::from_str(r#"{"autoplayEnabled":false}"#).unwrap();
         assert!(!disabled.autoplay_enabled);
         let snapshot: PlaybackSnapshot = serde_json::from_str("{}").unwrap();

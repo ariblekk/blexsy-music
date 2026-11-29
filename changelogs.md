@@ -6,6 +6,34 @@ Format berkas mengikuti prinsip [Keep a Changelog](https://keepachangelog.com/id
 
 ---
 
+## [1.0.6] - 2026-11-29
+
+### Added
+
+- **Blexsy Cloud Account & Full `spotifree-rs` Sync — Desktop & Android**: Integrasi penuh endpoint akun lokal (`POST /v1/auth/register`, `POST /v1/auth/login`, `POST /v1/auth/logout`, `GET /v1/me`, `PATCH /v1/me`, `POST /v1/me/password`, `DELETE /v1/me`) di Desktop (`src-tauri/src/account.rs`, halaman **Profil**) dan Android (`BlexsyAccountManager.kt`, `BlexsyAccountScreen.kt`, kartu akun di `ProfileScreen.kt`), termasuk sesi persisten (`account_session.json` / `SharedPreferences`), nama tampilan Unicode (`name`), ganti password, hapus akun permanen, serta manajemen perangkat (ubah nama & cabut sesi perangkat lain).
+- **Custom Profile Avatar & Listening Stats**: Unggah/hapus foto profil (`/v1/me/avatar`) atau ganti seed avatar DiceBear pada Desktop & Android, serta statistik mendengarkan cloud (`/v1/me/stats` — total putar, lagu teratas, artis teratas).
+- **Full Library Sync (Playlists, Liked Tracks, Saved Albums & History)**: Sinkronisasi otomatis playlist (termasuk edit nama/deskripsi/sampul dan ubah urutan lagu `/v1/me/playlists/{id}/tracks/reorder`), lagu disukai (`/v1/me/tracks`), album tersimpan (`/v1/me/albums`), dan riwayat putar (`/v1/me/history`) antar Desktop & Android.
+- **Spotify Connect-Style Device Switcher & Real-Time Remote Control**: Ikon pindah perangkat (`MonitorSpeaker`) di navbar atas & bar pemutar bawah Desktop (`DeviceConnectPopover`) serta TopBar & MiniPlayer Android (`DeviceConnectBottomSheet`), terhubung secara real-time melalui SSE (`/v1/me/events`) untuk perpindahan perangkat 1 klik/tap (`/v1/me/player/device`), jeda otomatis saat perangkat lain mengambil alih, dan kendali remote (`play`, `pause`, `previous`, `next`, `seek`, `volume`, `repeat`) melalui `/v1/me/player/commands`.
+- **GitHub Releases Update Checker — Desktop & Android**: Pengecekan versi otomatis saat aplikasi dibuka (dengan tombol **"Unduh"** langsung di toast pembaruan Desktop) dan pengecekan manual dari Pengaturan berbasis tag rilis `https://github.com/ariblekk/blexsy-music/releases`, lengkap dengan catatan rilis dan tautan unduh tervalidasi ke installer Windows (`.exe`/`.msi`) maupun APK Android (`.apk`).
+- **Desktop 10-Band Web Audio Equalizer & Presets**: Equalizer real-time 10-band (`31 Hz–16 kHz`) berbasis Web Audio `BiquadFilterNode` dengan 6 preset bawaan (*Flat*, *Bass Boost*, *Vocal*, *Pop*, *Rock*, *Acoustic*) dan slider manual per-band di Pengaturan yang tersimpan secara persisten di `DesktopSettings`.
+- **Desktop Always-on-Top Mini-Player**: Mode jendela kompak always-on-top yang berbagi elemen `<audio>` yang sama tanpa jeda pemutaran, menampilkan artwork, kontrol transport, progress slider, pratinjau 1 baris lirik aktif, serta tombol kembali ke jendela penuh (`Esc`) yang memulihkan ukuran jendela semula.
+- **Desktop Drag-and-Drop Queue & Playlist Reorder**: Pengurutan antrean di Right Dock (menjaga indeks lagu aktif tetap akurat) dan pengurutan lagu pada playlist pengguna secara native HTML5 drag-and-drop dengan sinkronisasi cloud otomatis.
+- **Desktop Keyboard Shortcuts, Live Tray Tooltip & Next-Track Stream Preload**: Pintasan keyboard baru (`M`/`Ctrl+M` mute, `ArrowLeft`/`ArrowRight` seek ±5 detik, `ArrowUp`/`ArrowDown` volume ±5%, `L` toggle Full Lyrics), tooltip System Tray dinamis (`Blexsy — Judul • Artis`), serta preload URL stream lagu berikutnya ~15 detik sebelum lagu selesai untuk transisi instan.
+
+### Changed & Removed
+
+- **Android Spotify Login Removal**: Menghapus alur login OAuth Spotify dan penyimpanan sesi akun Spotify di Android karena seluruh sinkronisasi pengguna kini menggunakan **Akun Blexsy**, sambil tetap mempertahankan browsing katalog Spotify publik (`SpotifyMetadata`/`SpotifyCatalog`) dan impor playlist Spotify publik via URL anonim.
+- **Desktop Profile Modal & Cleanup**: Memindahkan aksi **Edit Profil** ke ikon di sebelah badge paket dan menjadikannya dialog modal (`.fluent-dialog`), menghapus blok handoff pemutaran tersimpan di atas Statistik Global, mengekstrak engine Web Audio & prefetch ke `src/hooks/use-audio-engine.ts`, serta membersihkan kelas CSS profil yang sudah tidak terpakai.
+
+### Fixed & Improved
+
+- **Android-to-Desktop Remote Commands**: Memperbaiki format payload `POST /v1/me/player/commands` di Android (`BlexsyAccountRules.buildPlayerCommandBody`) agar field `type` dan `value` berada di top-level sesuai spesifikasi `spotifree-rs`, serta memperbaiki kondisi _race_ saat fade-out 180ms di Desktop (`!audioFadeRef.current.isPausing`).
+- **Desktop Device Switcher Popover Stability**: Memutus _infinite refresh loop_ pada `applyRemotePlayerSnapshot` di `src/App.tsx` dengan `accountDevicesRef` & `loadAndPlayQueueIndexRef`, memperbaiki styling tombol aksi di popover (`src/styles.css`), dan menaikkan `z-index` bar bawah saat popover aktif.
+- **Android Update Dialog Footer Alignment**: Menyelaraskan tombol **Rilis**, **Nanti**, dan **Unduh Update** dalam satu baris terpusat secara vertikal di `AppUpdateAvailableDialog`.
+- **Documentation**: Menambahkan `README.md` di root dan panduan build APK Android per-ABI (`-PsplitAbi`) di `README.md` serta `blexsy/README.md`.
+
+---
+
 ## [1.0.5] - 2026-11-28
 
 ### Added

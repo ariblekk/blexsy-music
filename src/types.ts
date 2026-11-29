@@ -235,6 +235,9 @@ export interface DesktopSettings {
   discordClientId: string;
   playerVolume: number;
   audioNormalization: boolean;
+  eqEnabled?: boolean;
+  eqPreset?: string;
+  eqBands?: number[];
   autoplayEnabled: boolean;
   windowWidthDp: number;
   windowHeightDp: number;
@@ -276,4 +279,93 @@ export interface PlaybackSnapshot {
   lastQueueSource: "CONTEXT" | "RADIO";
   lastContextTitle?: string | null;
   lastRadioSeed?: Track | null;
+}
+
+export interface AccountSessionView {
+  userId: string;
+  username: string;
+  name: string;
+  avatarUrl?: string | null;
+  avatarSeed?: string | null;
+  createdAt: number;
+  deviceId: string;
+  deviceName: string;
+  expiresAt: number;
+}
+
+export interface AccountTopTrack {
+  track: Track;
+  playCount: number;
+  lastPlayed: number;
+}
+
+export interface AccountTopArtist {
+  name: string;
+  playCount: number;
+}
+
+export interface AccountStats {
+  totalPlays: number;
+  topTracks: AccountTopTrack[];
+  topArtists: AccountTopArtist[];
+}
+
+export interface AccountSyncPayload {
+  playlists: Playlist[];
+  history: Track[];
+  favorites: Track[];
+  savedAlbums: AlbumSummary[];
+  stats?: AccountStats | null;
+}
+
+export interface AccountDevice {
+  id: string;
+  name: string;
+  lastSeen: number;
+  online: boolean;
+}
+
+export interface AccountPlayerState {
+  track: Track;
+  youtubeId: string;
+  positionMs: number;
+  playing: boolean;
+  queue: Track[];
+  volume?: number;
+  shuffle?: boolean;
+  repeat?: "off" | "track" | "context" | string;
+}
+
+export interface AccountPlayerSnapshot {
+  deviceId?: string | null;
+  revision: number;
+  state?: AccountPlayerState | null;
+  updatedAt: number;
+  serverTime: number;
+  conflict: boolean;
+}
+
+export interface AccountRemoteCommand {
+  id: string;
+  commandType: string;
+  value?: unknown;
+  revision: number;
+  createdAt: number;
+}
+
+export interface AccountSseEvent {
+  event: string;
+  player?: AccountPlayerSnapshot | null;
+  commands: AccountRemoteCommand[];
+}
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseUrl: string;
+  downloadUrl: string;
+  notes: string;
+  publishedAt: string;
 }

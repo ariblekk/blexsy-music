@@ -1,13 +1,17 @@
 import { SettingsDialog } from "@/components/settings-dialog";
 import { LibrarySidebar } from "@/components/library-sidebar";
 import { RightDock } from "@/components/right-dock";
+import { DeviceConnectPopover } from "@/components/device-connect-popover";
+import { MiniPlayer } from "@/components/mini-player";
 import { Slider } from "@/components/ui/slider";
+import { useAudioEngine } from "@/hooks/use-audio-engine";
+import { reorderQueueWithIndex } from "@/lib/queue-reorder";
 import { HomePage } from "@/pages/home-page";
 import { SearchPage } from "@/pages/search-page";
 import { LibraryPage } from "@/pages/library-page";
 import { DownloadsPage } from "@/pages/downloads-page";
 import { LyricsPage } from "@/pages/lyrics-page";
-import { ProfilePage, buildNotionistsAvatarUrl } from "@/pages/profile-page";
+import { ProfilePage } from "@/pages/profile-page";
 import { ArtistPage } from "@/pages/artist-page";
 import { AlbumPage } from "@/pages/album-page";
 import { PlaylistPage } from "@/pages/playlist-page";
@@ -19,6 +23,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { formatTime } from "@/lib/format-time";
 import { createAudioFadeController } from "@/lib/audio-fade";
 import { BioHtml } from "@/lib/bio-html";
+import {
+  computeSyncedPositionMs,
+  decideRemotePlaybackAction,
+  isCloudPlaylistId,
+  mergeAccountLibrary,
+  resolveAccountAvatarUrl,
+} from "@/lib/account-sync";
 import { getTrackArtists, type TrackArtistOption } from "@/lib/track-artists";
 import { RADIO_TARGET, RADIO_REFILL_THRESHOLD, RADIO_HISTORY, radioRetryDelay, sameTrack, uniqueRadioTracks } from "@/lib/radio-policy";
 import {
@@ -53,10 +64,20 @@ import {
   Mic2,
   Compass,
   FolderOpen,
+  MonitorSpeaker,
+  PictureInPicture2,
 } from "lucide-react";
 import type {
+  AccountDevice,
+  AccountPlayerSnapshot,
+  AccountRemoteCommand,
+  AccountSessionView,
+  AccountSseEvent,
+  AccountStats,
+  AccountSyncPayload,
   AlbumDetail,
   AlbumSummary,
+  AppUpdateInfo,
   ArtistDetail,
   ArtistSummary,
   BrowseCategory,
@@ -139,6 +160,25 @@ export default function App() {
   const [discordStatus, setDiscordStatus] = useState("Siap");
   const [discordSyncNonce, setDiscordSyncNonce] = useState(0);
   const latestPositionMsRef = useRef(0);
+  const libraryRef = useRef<LibrarySnapshot>(library);
+  libraryRef.current = library;
+
+  // Spotifree-rs Cloud Account State
+  const [accountSession, setAccountSession] = useState<AccountSessionView | null>(null);
+  const [accountStats, setAccountStats] = useState<AccountStats | null>(null);
+  const [defaultDeviceName, setDefaultDeviceName] = useState("Blexsy Desktop");
+  const [accountDevices, setAccountDevices] = useState<AccountDevice[]>([]);
+  const accountDevicesRef = useRef<AccountDevice[]>([]);
+  accountDevicesRef.current = accountDevices;
+  const [accountPlayer, setAccountPlayer] = useState<AccountPlayerSnapshot | null>(null);
+  const [isAccountSyncing, setIsAccountSyncing] = useState(false);
+  const [devicePopoverAnchor, setDevicePopoverAnchor] = useState<"top" | "bottom" | null>(null);
+  const accountPlayerRevisionRef = useRef(0);
+  const accountLastPushedRevisionRef = useRef(0);
+  const accountPlayerRef = useRef<AccountPlayerSnapshot | null>(null);
+  const yieldedToRemoteRef = useRef(false);
+  const localClaimPendingRef = useRef(false);
+  const handledCmdIdsRef = useRef<Set<string>>(new Set());
 
   // Audio Player State
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
@@ -176,7 +216,7 @@ export default function App() {
     }
   });
   const updateProfileName = useCallback((nextName: string) => {
-    const cleanName = nextName.trim().slice(0, 48) || "Blexsy Listener";
+    const cleanName = nextName.trim().slice(0, 100) || "Blexsy Listener";
     setProfileName(cleanName);
     try {
       localStorage.setItem("blexsy.profileName", cleanName);
@@ -186,6 +226,7 @@ export default function App() {
   }, []);
   const [scrubMs, setScrubMs] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isMiniPlayer, setIsMiniPlayer] = useState(false);
 
   // Lyrics & Translation
   const [lyricsData, setLyricsData] = useState<LyricsResult | null>(null);
@@ -204,6 +245,9 @@ export default function App() {
 
   // Modals & Context Menu
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [showCreatePlaylistModal, setShowCreatePlaylistModal] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [showImportSpotifyModal, setShowImportSpotifyModal] = useState(false);
@@ -225,19 +269,28 @@ export default function App() {
   const [showSleepTimerModal, setShowSleepTimerModal] = useState(false);
   const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
   const [contextMenu, setContextMenu] = useState<TrackContextMenu | null>(null);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toastState, setToastState] = useState<{
+    message: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
   const [cmdResults, setCmdResults] = useState<SearchResultData | null>(null);
   const [isCmdSearching, setIsCmdSearching] = useState(false);
 
-  // Audio Element & Web Audio API Normalization Nodes
+  // Audio Element & Web Audio API Engine (10-Band EQ + Loudness Normalization + Stream Prefetch)
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioFadeRef = useRef(createAudioFadeController());
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const compressorRef = useRef<DynamicsCompressorNode | null>(null);
-  const gainNodeRef = useRef<GainNode | null>(null);
+  const {
+    ensureWebAudioChain,
+    applyAudioNodes,
+    prefetchTrackStream,
+    resolveOrPrefetchStream,
+  } = useAudioEngine(audioRef);
+  const lastPrefetchedTrackIdRef = useRef<string | null>(null);
   const waitingForRadioRef = useRef(false);
   const radioSessionRef = useRef(0);
   const radioRequestRef = useRef<number | null>(null);
@@ -265,12 +318,26 @@ export default function App() {
   const spinRecordedRef = useRef(false);
   const pendingSeekMsRef = useRef<number | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    setTimeout(() => {
-      setToastMsg((cur) => (cur === msg ? null : cur));
-    }, 2800);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, action?: { label: string; onClick: () => void }) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToastState({
+        message: msg,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToastState(null);
+          toastTimerRef.current = null;
+        },
+        action ? 8000 : 2800
+      );
+    },
+    []
+  );
 
   // Persist Library helper
   const persistLibrary = useCallback((nextLib: LibrarySnapshot) => {
@@ -288,48 +355,13 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Setup Web Audio API chain for Real-Time Loudness Normalization
-  const ensureWebAudioChain = useCallback(
-    (normEnabled: boolean) => {
-      const audioEl = audioRef.current;
-      if (!audioEl) return;
-      try {
-        if (!audioCtxRef.current) {
-          const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          const ctx = new Ctx();
-          const source = ctx.createMediaElementSource(audioEl);
-          const comp = ctx.createDynamicsCompressor();
-          comp.threshold.value = -22;
-          comp.knee.value = 18;
-          comp.ratio.value = 3.5;
-          comp.attack.value = 0.005;
-          comp.release.value = 0.22;
-
-          const gain = ctx.createGain();
-          gain.gain.value = normEnabled ? 1.22 : 1.0;
-
-          source.connect(comp);
-          comp.connect(gain);
-          gain.connect(ctx.destination);
-
-          audioCtxRef.current = ctx;
-          compressorRef.current = comp;
-          gainNodeRef.current = gain;
-        }
-        if (audioCtxRef.current.state === "suspended") {
-          audioCtxRef.current.resume().catch(() => {});
-        }
-        if (compressorRef.current && gainNodeRef.current) {
-          compressorRef.current.ratio.value = normEnabled ? 3.5 : 1.0;
-          compressorRef.current.threshold.value = normEnabled ? -22 : 0;
-          gainNodeRef.current.gain.value = normEnabled ? 1.22 : 1.0;
-        }
-      } catch {
-        // Fallback to direct HTML5 audio if AudioContext already bound
-      }
-    },
-    []
-  );
+  useEffect(() => {
+    applyAudioNodes(
+      settings.audioNormalization,
+      Boolean(settings.eqEnabled),
+      settings.eqBands
+    );
+  }, [applyAudioNodes, settings.audioNormalization, settings.eqEnabled, settings.eqBands]);
 
   // Extract dominant & secondary ambient colors from current track artwork
   useEffect(() => {
@@ -394,7 +426,7 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [loadedSettings, loadedLib, snapshot, dirPath, loadedDownloads] = await Promise.all([
+        const [loadedSettings, loadedLib, snapshot, dirPath, loadedDownloads, devName, savedAccount] = await Promise.all([
           invoke<DesktopSettings>("load_settings").catch(() => DEFAULT_SETTINGS),
           invoke<LibrarySnapshot>("load_library").catch(() => ({
             favorites: [],
@@ -407,13 +439,40 @@ export default function App() {
           invoke<PlaybackSnapshot>("load_playback_snapshot").catch(() => null),
           invoke<string>("get_data_dir_path").catch(() => ""),
           invoke<DownloadedTrack[]>("load_downloads").catch(() => []),
+          invoke<string>("account_default_device_name").catch(() => "Blexsy Desktop"),
+          invoke<AccountSessionView | null>("account_get_session").catch(() => null),
         ]);
 
         setSettings(loadedSettings);
         setVolume(loadedSettings.playerVolume ?? 0.8);
         setLibrary(loadedLib);
+        libraryRef.current = loadedLib;
         setDataDirPath(dirPath);
         setDownloads(loadedDownloads);
+        setDefaultDeviceName(devName || "Blexsy Desktop");
+        if (savedAccount) {
+          setAccountSession(savedAccount);
+          if (savedAccount.name?.trim()) {
+            updateProfileName(savedAccount.name);
+          }
+          invoke<AccountSyncPayload>("account_sync_library")
+            .then((cloud) => {
+              const merged = mergeAccountLibrary(libraryRef.current, cloud);
+              persistLibrary(merged);
+              if (cloud.stats) setAccountStats(cloud.stats);
+            })
+            .catch(() => {});
+          invoke<AccountDevice[]>("account_get_devices")
+            .then(setAccountDevices)
+            .catch(() => {});
+          invoke<AccountPlayerSnapshot>("account_get_player")
+            .then((snap) => {
+              accountPlayerRevisionRef.current = snap.revision;
+              accountPlayerRef.current = snap;
+              setAccountPlayer(snap);
+            })
+            .catch(() => {});
+        }
 
         if (snapshot?.lastTrack) {
           const restoredQueue =
@@ -453,8 +512,47 @@ export default function App() {
       invoke<BrowseCategory[]>("get_browse_categories")
         .then(setBrowseCategories)
         .catch(() => {});
+
+      invoke<AppUpdateInfo>("check_app_update")
+        .then((info) => {
+          setUpdateInfo(info);
+          if (info.hasUpdate) {
+            showToast(`Update Blexsy v${info.latestVersion} tersedia`, {
+              label: "Unduh",
+              onClick: () => {
+                invoke("open_external_url", { url: info.downloadUrl }).catch((err) =>
+                  showToast(String(err))
+                );
+              },
+            });
+          }
+        })
+        .catch(() => {});
     })();
   }, []);
+
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      setIsCheckingUpdate(true);
+      setUpdateError(null);
+      try {
+        const info = await invoke<AppUpdateInfo>("check_app_update");
+        setUpdateInfo(info);
+        if (info.hasUpdate) {
+          showToast(`Update Blexsy v${info.latestVersion} tersedia`);
+        } else if (!silent) {
+          showToast(`Blexsy sudah versi terbaru (v${info.currentVersion})`);
+        }
+      } catch (err) {
+        const msg = String(err);
+        setUpdateError(msg);
+        if (!silent) showToast(msg);
+      } finally {
+        setIsCheckingUpdate(false);
+      }
+    },
+    [showToast]
+  );
 
   // Load and play a track at a specific queue index
   const loadAndPlayQueueIndex = useCallback(
@@ -478,17 +576,18 @@ export default function App() {
 
       setIsBuffering(true);
       try {
-        const res = await invoke<{ streamUrl: string; youtubeId: string }>(
-          "resolve_track_stream",
-          { track }
-        );
+        const res = await resolveOrPrefetchStream(track);
         const updatedTrack: Track = { ...track, youtubeId: res.youtubeId };
         setCurrentTrack(updatedTrack);
 
         const audioEl = audioRef.current;
         if (audioEl) {
           audioFadeRef.current.cancel();
-          ensureWebAudioChain(settings.audioNormalization);
+          ensureWebAudioChain(
+            settings.audioNormalization,
+            Boolean(settings.eqEnabled),
+            settings.eqBands
+          );
           audioEl.src = res.streamUrl;
           audioEl.volume = isMuted ? 0 : volume;
           if (startPosMs > 0) {
@@ -508,8 +607,20 @@ export default function App() {
         setIsBuffering(false);
       }
     },
-    [ensureWebAudioChain, isMuted, settings.audioNormalization, showToast, volume]
+    [
+      ensureWebAudioChain,
+      isMuted,
+      resolveOrPrefetchStream,
+      settings.audioNormalization,
+      settings.eqBands,
+      settings.eqEnabled,
+      showToast,
+      volume,
+    ]
   );
+
+  const loadAndPlayQueueIndexRef = useRef(loadAndPlayQueueIndex);
+  loadAndPlayQueueIndexRef.current = loadAndPlayQueueIndex;
 
   const fetchAndAppendRadio = useCallback(async (seed: Track) => {
     const session = radioSessionRef.current;
@@ -652,7 +763,11 @@ export default function App() {
     if (audioEl.paused || audioFadeRef.current.isPausing) {
       const wasPaused = audioEl.paused;
       audioFadeRef.current.cancel();
-      ensureWebAudioChain(settings.audioNormalization);
+      ensureWebAudioChain(
+        settings.audioNormalization,
+        Boolean(settings.eqEnabled),
+        settings.eqBands
+      );
       setIsPlaying(true);
       if (wasPaused) {
         audioEl.volume = 0;
@@ -678,6 +793,8 @@ export default function App() {
     queue,
     queueIndex,
     settings.audioNormalization,
+    settings.eqBands,
+    settings.eqEnabled,
     volume,
   ]);
 
@@ -772,6 +889,77 @@ export default function App() {
     [queueIndex]
   );
 
+  const reorderQueue = useCallback((fromIdx: number, toIdx: number) => {
+    const { items, activeIndex } = reorderQueueWithIndex(
+      queueRef.current,
+      queueIndexRef.current,
+      fromIdx,
+      toIdx
+    );
+    setQueue(items);
+    setQueueIndex(activeIndex);
+  }, []);
+
+  const toggleMiniPlayer = useCallback(async () => {
+    const next = !isMiniPlayer;
+    try {
+      await invoke<boolean>("set_mini_player_mode", { enabled: next });
+      setIsMiniPlayer(next);
+      if (next) {
+        setIsFullscreen(false);
+        setShowFullLyrics(false);
+        setDevicePopoverAnchor(null);
+      }
+    } catch {
+      // Ignore window resize errors in non-Tauri preview
+      setIsMiniPlayer(next);
+    }
+  }, [isMiniPlayer]);
+
+  const toggleMute = useCallback(() => {
+    const audioEl = audioRef.current;
+    if (isMuted || volume === 0) {
+      const nextVol = volume > 0 ? volume : 0.8;
+      if (volume === 0) setVolume(nextVol);
+      setIsMuted(false);
+      if (audioEl && !audioFadeRef.current.isPausing) {
+        if (audioEl.paused) {
+          audioEl.volume = nextVol;
+        } else {
+          audioFadeRef.current.fadeTo(audioEl, nextVol, 160);
+        }
+      }
+    } else {
+      setIsMuted(true);
+      if (audioEl && !audioFadeRef.current.isPausing) {
+        if (audioEl.paused) {
+          audioEl.volume = 0;
+        } else {
+          audioFadeRef.current.fadeTo(audioEl, 0, 160);
+        }
+      }
+    }
+  }, [isMuted, volume]);
+
+  const handleVolumeUpdate = useCallback(
+    (newVol: number) => {
+      const clamped = Math.max(0, Math.min(1, newVol));
+      setVolume(clamped);
+      setIsMuted(clamped === 0);
+      if (audioRef.current) {
+        if (audioFadeRef.current.isPausing) {
+          audioFadeRef.current.cancel();
+          audioRef.current.pause();
+        } else {
+          audioFadeRef.current.cancel();
+        }
+        audioRef.current.volume = clamped;
+      }
+      persistSettings({ ...settings, playerVolume: clamped });
+    },
+    [persistSettings, settings]
+  );
+
   // Toggle Fullscreen (Native Tauri Win32 Window Fullscreen)
   const toggleFullscreen = useCallback(async () => {
     try {
@@ -826,7 +1014,7 @@ export default function App() {
 
   latestPositionMsRef.current = positionMs;
 
-  // Update Windows SMTC Media Session
+  // Update Windows SMTC Media Session & System Tray Tooltip
   useEffect(() => {
     if ("mediaSession" in navigator && currentTrack) {
       navigator.mediaSession.metadata = new MediaMetadata({
@@ -843,6 +1031,10 @@ export default function App() {
       navigator.mediaSession.setActionHandler("previoustrack", playPrevious);
       navigator.mediaSession.setActionHandler("nexttrack", playNext);
     }
+    const tooltip = currentTrack
+      ? `${isPlaying ? "Blexsy" : "Blexsy (Dijeda)"} — ${currentTrack.title} • ${currentTrack.artist}`
+      : "Blexsy Music";
+    invoke("set_tray_tooltip", { tooltip }).catch(() => {});
   }, [currentTrack, isPlaying, playNext, playPrevious, togglePlayPause]);
 
   // Update Discord Rich Presence (tracks play/pause, track switch, duration load, seek, and settings toggle)
@@ -917,6 +1109,590 @@ export default function App() {
     if (!currentTrack) return;
     flushPlaybackSnapshot();
   }, [currentTrack?.id, queue.length, queueSource, contextTitle, isPlaying, flushPlaybackSnapshot]);
+
+  // Spotifree-rs Cloud Account Actions & Sync
+  const applyRemotePlayerSnapshot = useCallback(
+    (snap: AccountPlayerSnapshot, devicesList?: AccountDevice[]) => {
+      const prev = accountPlayerRef.current;
+      accountPlayerRevisionRef.current = snap.revision;
+      accountPlayerRef.current = snap;
+      setAccountPlayer(snap);
+
+      const myDeviceId = accountSession?.deviceId;
+      if (!myDeviceId || localClaimPendingRef.current) return;
+
+      const audioEl = audioRef.current;
+      const locallyPlaying = Boolean(audioEl && !audioEl.paused);
+      const action = decideRemotePlaybackAction({
+        myDeviceId,
+        isLocallyPlaying: locallyPlaying,
+        prevSnapshot: prev,
+        nextSnapshot: snap,
+        lastPushedRevision: accountLastPushedRevisionRef.current,
+      });
+
+      if (action === "pause_yield") {
+        yieldedToRemoteRef.current = true;
+        if (audioEl && !audioEl.paused) {
+          setIsPlaying(false);
+          audioFadeRef.current.fadeTo(audioEl, 0, 180, { pauseOnComplete: true });
+        }
+        const devName =
+          (devicesList || accountDevicesRef.current).find((d) => d.id === snap.deviceId)?.name ||
+          "perangkat lain";
+        showToast(`Dijeda — sedang diputar di ${devName}`);
+      } else if (action === "takeover_play" && snap.state?.track) {
+        yieldedToRemoteRef.current = false;
+        accountLastPushedRevisionRef.current = snap.revision;
+        const st = snap.state;
+        const syncedPos = computeSyncedPositionMs(snap);
+        const mergedQueue: Track[] = [
+          st.track,
+          ...st.queue.filter((t) => t.id !== st.track.id),
+        ].map((t, i) => ({
+          ...t,
+          youtubeId: i === 0 && st.youtubeId ? st.youtubeId : t.youtubeId,
+          queueEntryId: `${t.id}-handoff-${i}-${Date.now()}`,
+          queueTier: "CONTEXT",
+        }));
+        resetRadioSession([]);
+        setQueueSource("CONTEXT");
+        setContextTitle("Lanjutan Perangkat");
+        setRadioSeed(null);
+        setQueue(mergedQueue);
+        loadAndPlayQueueIndexRef.current(mergedQueue, 0, syncedPos, true).catch(() => {});
+        showToast(`Melanjutkan "${st.track.title}" di perangkat ini`);
+      }
+    },
+    [accountSession?.deviceId, resetRadioSession, showToast]
+  );
+
+  const refreshAccountDevicesAndPlayer = useCallback(async () => {
+    try {
+      const [devices, playerSnap] = await Promise.all([
+        invoke<AccountDevice[]>("account_get_devices").catch(() => []),
+        invoke<AccountPlayerSnapshot>("account_get_player").catch(() => null),
+      ]);
+      setAccountDevices(devices);
+      if (playerSnap) {
+        applyRemotePlayerSnapshot(playerSnap, devices);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, [applyRemotePlayerSnapshot]);
+
+  const syncAccountLibrary = useCallback(
+    async (silent = false) => {
+      setIsAccountSyncing(true);
+      try {
+        const cloud = await invoke<AccountSyncPayload>("account_sync_library");
+        const merged = mergeAccountLibrary(libraryRef.current, cloud);
+        persistLibrary(merged);
+        if (cloud.stats) setAccountStats(cloud.stats);
+        await refreshAccountDevicesAndPlayer();
+        if (!silent) {
+          showToast(
+            `Tersinkron: ${cloud.favorites.length} disukai, ${cloud.playlists.length} playlist & ${cloud.savedAlbums.length} album`
+          );
+        }
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("kedaluwarsa")) {
+          setAccountSession(null);
+          setAccountStats(null);
+          setAccountDevices([]);
+          setAccountPlayer(null);
+        }
+        if (!silent) showToast(msg);
+      } finally {
+        setIsAccountSyncing(false);
+      }
+    },
+    [persistLibrary, refreshAccountDevicesAndPlayer, showToast]
+  );
+
+  const handleAccountLogin = useCallback(
+    async (username: string, password: string, deviceName: string) => {
+      const sess = await invoke<AccountSessionView>("account_login", {
+        username,
+        password,
+        deviceName,
+      });
+      setAccountSession(sess);
+      updateProfileName(sess.name || sess.username);
+      showToast(`Masuk sebagai ${sess.name || `@${sess.username}`}`);
+      await syncAccountLibrary(true);
+    },
+    [showToast, syncAccountLibrary, updateProfileName]
+  );
+
+  const handleAccountRegister = useCallback(
+    async (username: string, password: string, deviceName: string, displayName?: string) => {
+      const sess = await invoke<AccountSessionView>("account_register", {
+        username,
+        password,
+        deviceName,
+        name: displayName?.trim() || null,
+      });
+      setAccountSession(sess);
+      updateProfileName(sess.name || sess.username);
+      showToast(`Akun ${sess.name || `@${sess.username}`} dibuat & tersambung`);
+      await syncAccountLibrary(true);
+    },
+    [showToast, syncAccountLibrary, updateProfileName]
+  );
+
+  const handleUpdateProfileName = useCallback(
+    async (nextName: string) => {
+      const cleanName = nextName.trim().slice(0, 100) || "Blexsy Listener";
+      updateProfileName(cleanName);
+      if (!accountSession) return;
+      try {
+        const updated = await invoke<AccountSessionView>("account_update_profile", {
+          name: cleanName,
+        });
+        setAccountSession(updated);
+        updateProfileName(updated.name || updated.username);
+        showToast("Profil disimpan ke akun");
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("kedaluwarsa")) {
+          setAccountSession(null);
+        }
+        showToast(msg);
+      }
+    },
+    [accountSession, showToast, updateProfileName]
+  );
+
+  const handleUpdateProfileAvatarSeed = useCallback(
+    async (seed: string | null) => {
+      if (!accountSession) return;
+      const updated = await invoke<AccountSessionView>("account_update_profile", {
+        avatarSeed: seed,
+        clearAvatarSeed: seed === null,
+      });
+      setAccountSession(updated);
+      showToast(seed ? "Seed avatar diperbarui" : "Seed avatar direset");
+    },
+    [accountSession, showToast]
+  );
+
+  const handleUploadProfileAvatar = useCallback(
+    async (base64Data: string) => {
+      if (!accountSession) return;
+      try {
+        const updated = await invoke<AccountSessionView>("account_upload_avatar", {
+          base64Data,
+        });
+        setAccountSession(updated);
+        showToast("Foto avatar berhasil diunggah");
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [accountSession, showToast]
+  );
+
+  const handleDeleteProfileAvatar = useCallback(async () => {
+    if (!accountSession) return;
+    try {
+      const updated = await invoke<AccountSessionView>("account_delete_avatar");
+      setAccountSession(updated);
+      showToast("Foto avatar dihapus");
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [accountSession, showToast]);
+
+  const handleAccountLogout = useCallback(async () => {
+    await invoke("account_logout").catch(() => {});
+    setAccountSession(null);
+    setAccountStats(null);
+    setAccountDevices([]);
+    setAccountPlayer(null);
+    accountPlayerRef.current = null;
+    accountPlayerRevisionRef.current = 0;
+    accountLastPushedRevisionRef.current = 0;
+    yieldedToRemoteRef.current = false;
+    localClaimPendingRef.current = false;
+    showToast("Keluar dari akun Blexsy");
+  }, [showToast]);
+
+  const handleAccountRenameDevice = useCallback(
+    async (deviceId: string, name: string) => {
+      if (!accountSession) return;
+      try {
+        const clean = await invoke<string>("account_rename_device", { deviceId, name });
+        if (deviceId === accountSession.deviceId) {
+          setAccountSession((prev) => (prev ? { ...prev, deviceName: clean } : prev));
+        }
+        await refreshAccountDevicesAndPlayer();
+        showToast(`Nama perangkat diubah ke "${clean}"`);
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [accountSession, refreshAccountDevicesAndPlayer, showToast]
+  );
+
+  const handleAccountRevokeDevice = useCallback(
+    async (deviceId: string) => {
+      if (!accountSession) return;
+      try {
+        await invoke("account_revoke_device", { deviceId });
+        if (deviceId === accountSession.deviceId) {
+          setAccountSession(null);
+          setAccountStats(null);
+          setAccountDevices([]);
+          setAccountPlayer(null);
+          showToast("Sesi perangkat ini dicabut");
+        } else {
+          await refreshAccountDevicesAndPlayer();
+          showToast("Perangkat dikeluarkan dari akun");
+        }
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [accountSession, refreshAccountDevicesAndPlayer, showToast]
+  );
+
+  const handleAccountChangePassword = useCallback(
+    async (currentPassword: string, newPassword: string, revokeOtherSessions: boolean) => {
+      await invoke("account_change_password", {
+        currentPassword,
+        newPassword,
+        revokeOtherSessions,
+      });
+      if (revokeOtherSessions) {
+        await refreshAccountDevicesAndPlayer();
+      }
+      showToast("Password akun berhasil diubah");
+    },
+    [refreshAccountDevicesAndPlayer, showToast]
+  );
+
+  const handleAccountDeleteAccount = useCallback(
+    async (password: string) => {
+      await invoke("account_delete_account", { password });
+      setAccountSession(null);
+      setAccountStats(null);
+      setAccountDevices([]);
+      setAccountPlayer(null);
+      accountPlayerRef.current = null;
+      accountPlayerRevisionRef.current = 0;
+      accountLastPushedRevisionRef.current = 0;
+      showToast("Akun berhasil dihapus permanen");
+    },
+    [showToast]
+  );
+
+  const handleAccountSendCommand = useCallback(
+    async (commandType: string, value?: unknown) => {
+      if (!accountSession) return;
+      try {
+        await invoke("account_send_player_command", {
+          revision: accountPlayerRevisionRef.current,
+          commandType,
+          value: value === undefined ? null : value,
+        });
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [accountSession, showToast]
+  );
+
+  const handleAccountResumeHere = useCallback(async () => {
+    if (!accountSession) return;
+    try {
+      let snap = await invoke<AccountPlayerSnapshot>("account_get_player");
+      accountPlayerRevisionRef.current = snap.revision;
+      accountPlayerRef.current = snap;
+      setAccountPlayer(snap);
+      if (!snap.state?.track) {
+        showToast("Belum ada pemutaran tersimpan di akun.");
+        return;
+      }
+      yieldedToRemoteRef.current = false;
+      localClaimPendingRef.current = true;
+      if (snap.deviceId && snap.deviceId !== accountSession.deviceId) {
+        snap = await invoke<AccountPlayerSnapshot>("account_transfer_device", {
+          revision: snap.revision,
+          deviceId: accountSession.deviceId,
+        });
+        accountPlayerRevisionRef.current = snap.revision;
+        accountLastPushedRevisionRef.current = snap.revision;
+        accountPlayerRef.current = snap;
+        setAccountPlayer(snap);
+      }
+      const st = snap.state;
+      if (!st) return;
+      const syncedPos = computeSyncedPositionMs(snap);
+      const mergedQueue = [
+        st.track,
+        ...st.queue.filter((t) => t.id !== st.track.id),
+      ].map((t, i) => ({
+        ...t,
+        youtubeId: i === 0 && st.youtubeId ? st.youtubeId : t.youtubeId,
+        queueEntryId: `${t.id}-handoff-${i}-${Date.now()}`,
+        queueTier: "CONTEXT",
+      }));
+      resetRadioSession([]);
+      setQueueSource("CONTEXT");
+      setContextTitle("Lanjutan Perangkat");
+      setRadioSeed(null);
+      setQueue(mergedQueue);
+      await loadAndPlayQueueIndex(mergedQueue, 0, syncedPos, true);
+      showToast(`Melanjutkan "${st.track.title}" di perangkat ini`);
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      localClaimPendingRef.current = false;
+    }
+  }, [accountSession, loadAndPlayQueueIndex, resetRadioSession, showToast]);
+
+  const handleAccountTransferDevice = useCallback(
+    async (targetDeviceId: string) => {
+      if (!accountSession) return;
+      try {
+        const snap = await invoke<AccountPlayerSnapshot>("account_transfer_device", {
+          revision: accountPlayerRevisionRef.current,
+          deviceId: targetDeviceId,
+        });
+        accountPlayerRevisionRef.current = snap.revision;
+        accountLastPushedRevisionRef.current = snap.revision;
+        accountPlayerRef.current = snap;
+        setAccountPlayer(snap);
+        if (targetDeviceId !== accountSession.deviceId && audioRef.current && !audioRef.current.paused) {
+          yieldedToRemoteRef.current = true;
+          setIsPlaying(false);
+          audioFadeRef.current.fadeTo(audioRef.current, 0, 180, { pauseOnComplete: true });
+        }
+        await refreshAccountDevicesAndPlayer();
+        showToast("Pemutaran dialihkan ke perangkat tujuan");
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [accountSession, refreshAccountDevicesAndPlayer, showToast]
+  );
+
+  // Refresh devices & remote player whenever user opens Profile tab while signed in
+  useEffect(() => {
+    if (!accountSession || activeTab !== "profile" || currentRoute.kind !== "tab") return;
+    refreshAccountDevicesAndPlayer();
+    invoke<AccountStats>("account_get_stats")
+      .then(setAccountStats)
+      .catch(() => {});
+  }, [accountSession, activeTab, currentRoute.kind, refreshAccountDevicesAndPlayer]);
+
+  // Low-frequency fallback polling (primary real-time sync arrives via SSE /v1/me/events)
+  useEffect(() => {
+    if (!accountSession) return;
+    const interval = setInterval(() => {
+      invoke<AccountPlayerSnapshot>("account_get_player")
+        .then((snap) => {
+          if (snap) applyRemotePlayerSnapshot(snap);
+        })
+        .catch(() => {});
+    }, 20000);
+    return () => clearInterval(interval);
+  }, [accountSession, applyRemotePlayerSnapshot]);
+
+  // Push active playback state to /v1/me/player (explicit play claims ownership; heartbeat yields on conflict)
+  const pushAccountPlayerState = useCallback(
+    async (forceClaim: boolean) => {
+      if (!accountSession) return;
+      const cur = latestSnapshotRef.current;
+      const track = cur.currentTrack;
+      if (!track || !track.youtubeId) return;
+      const upcoming = cur.queue.slice(Math.max(0, queueIndexRef.current + 1), queueIndexRef.current + 51);
+      const playingNow = Boolean(
+        audioRef.current && !audioRef.current.paused && !audioFadeRef.current.isPausing
+      );
+      const effectiveVol = isMuted ? 0 : volume;
+      const repeatWire = repeatMode === "ONE" ? "track" : repeatMode === "ALL" ? "context" : "off";
+
+      // If we were just paused because another device took over, do NOT push playing=false back
+      if (!playingNow && yieldedToRemoteRef.current) return;
+      if (playingNow) {
+        yieldedToRemoteRef.current = false;
+      }
+
+      if (forceClaim && playingNow) {
+        localClaimPendingRef.current = true;
+      }
+      try {
+        let snap = await invoke<AccountPlayerSnapshot>("account_push_player", {
+          revision: accountPlayerRevisionRef.current,
+          track,
+          youtubeId: track.youtubeId,
+          positionMs: Math.floor(latestPositionMsRef.current),
+          playing: playingNow,
+          queue: upcoming,
+          volume: effectiveVol,
+          shuffle: false,
+          repeat: repeatWire,
+        });
+        if (snap.conflict) {
+          if (forceClaim && playingNow) {
+            snap = await invoke<AccountPlayerSnapshot>("account_push_player", {
+              revision: snap.revision,
+              track,
+              youtubeId: track.youtubeId,
+              positionMs: Math.floor(latestPositionMsRef.current),
+              playing: true,
+              queue: upcoming,
+              volume: effectiveVol,
+              shuffle: false,
+              repeat: repeatWire,
+            });
+            accountPlayerRevisionRef.current = snap.revision;
+            accountLastPushedRevisionRef.current = snap.revision;
+            accountPlayerRef.current = snap;
+            setAccountPlayer(snap);
+          } else {
+            // Heartbeat hit a 409 conflict: another device took over -> pause gracefully
+            localClaimPendingRef.current = false;
+            applyRemotePlayerSnapshot(snap);
+          }
+          return;
+        }
+        accountPlayerRevisionRef.current = snap.revision;
+        accountLastPushedRevisionRef.current = snap.revision;
+        accountPlayerRef.current = snap;
+        setAccountPlayer(snap);
+      } catch {
+        // Best-effort cloud player sync
+      } finally {
+        localClaimPendingRef.current = false;
+      }
+    },
+    [accountSession, applyRemotePlayerSnapshot, isMuted, repeatMode, volume]
+  );
+
+  // Real-time SSE listener (/v1/me/events) for instant device handoff, auto-pause, & remote commands
+  const remoteCmdHandlersRef = useRef<{
+    togglePlayPause: () => void;
+    playNext: () => void;
+    playPrevious: () => void;
+    seekToMs: (ms: number) => void;
+    handleVolumeUpdate: (vol: number) => void;
+    pushAccountPlayerState: (forceClaim: boolean) => Promise<void>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!accountSession) return;
+    let disposed = false;
+    let unlistenSse: (() => void) | null = null;
+    let unlistenRevoked: (() => void) | null = null;
+
+    listen<AccountSseEvent>("account-sse-event", (ev) => {
+      if (disposed) return;
+      const payload = ev.payload;
+      if (payload.player) {
+        applyRemotePlayerSnapshot(payload.player);
+      }
+      if (payload.commands && payload.commands.length > 0) {
+        let executedAny = false;
+        for (const cmd of payload.commands as AccountRemoteCommand[]) {
+          if (!cmd.id || handledCmdIdsRef.current.has(cmd.id)) continue;
+          handledCmdIdsRef.current.add(cmd.id);
+          if (handledCmdIdsRef.current.size > 200) {
+            handledCmdIdsRef.current.clear();
+            handledCmdIdsRef.current.add(cmd.id);
+          }
+          const h = remoteCmdHandlersRef.current;
+          const audioEl = audioRef.current;
+          const locallyPlaying = Boolean(
+            audioEl && !audioEl.paused && !audioFadeRef.current.isPausing
+          );
+          switch (cmd.commandType) {
+            case "play":
+              if (!locallyPlaying) h?.togglePlayPause();
+              break;
+            case "pause":
+              if (locallyPlaying) h?.togglePlayPause();
+              break;
+            case "next":
+              h?.playNext();
+              break;
+            case "previous":
+              h?.playPrevious();
+              break;
+            case "seek":
+              if (typeof cmd.value === "number") h?.seekToMs(cmd.value);
+              break;
+            case "volume":
+              if (typeof cmd.value === "number") h?.handleVolumeUpdate(cmd.value);
+              break;
+            case "repeat":
+              if (cmd.value === "track") setRepeatMode("ONE");
+              else if (cmd.value === "context") setRepeatMode("ALL");
+              else setRepeatMode("OFF");
+              break;
+            default:
+              break;
+          }
+          executedAny = true;
+          invoke("account_ack_player_command", { commandId: cmd.id }).catch(() => {});
+        }
+        if (executedAny) {
+          setTimeout(() => {
+            remoteCmdHandlersRef.current?.pushAccountPlayerState(false);
+          }, 350);
+        }
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenSse = fn;
+    });
+
+    listen("account-session-revoked", () => {
+      if (disposed) return;
+      setAccountSession(null);
+      setAccountStats(null);
+      setAccountDevices([]);
+      setAccountPlayer(null);
+      showToast("Sesi akun dicabut dari perangkat lain");
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenRevoked = fn;
+    });
+
+    return () => {
+      disposed = true;
+      unlistenSse?.();
+      unlistenRevoked?.();
+    };
+  }, [accountSession, applyRemotePlayerSnapshot, showToast]);
+
+  useEffect(() => {
+    if (!accountSession || !currentTrack?.youtubeId) return;
+    if (!isPlaying && yieldedToRemoteRef.current) return;
+    if (isPlaying) {
+      yieldedToRemoteRef.current = false;
+      localClaimPendingRef.current = true;
+    }
+    const timer = setTimeout(() => {
+      pushAccountPlayerState(true);
+    }, 300);
+    return () => {
+      clearTimeout(timer);
+      localClaimPendingRef.current = false;
+    };
+  }, [accountSession, currentTrack?.id, currentTrack?.youtubeId, isPlaying, pushAccountPlayerState]);
+
+  useEffect(() => {
+    if (!accountSession || !isPlaying || !currentTrack?.youtubeId) return;
+    const interval = setInterval(() => {
+      pushAccountPlayerState(false);
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [accountSession, isPlaying, currentTrack?.youtubeId, pushAccountPlayerState]);
 
   useEffect(() => {
     if (!currentTrack || !isPlaying) return;
@@ -1057,17 +1833,20 @@ export default function App() {
     };
   }, [currentTrack?.id, lyricsData, showTranslation]);
 
-  // Global Keyboard Shortcuts (Space, F11, Escape, Ctrl+K, Ctrl+M, Ctrl+Left/Right)
+  // Global Keyboard Shortcuts (Space, F11, Escape, Ctrl+K/F/M, M, L, Arrows, Ctrl+Left/Right)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       const isInput = tag === "INPUT" || tag === "TEXTAREA";
+      const keyLower = e.key.toLowerCase();
 
       if (e.key === "F11") {
         e.preventDefault();
         toggleFullscreen();
       } else if (e.key === "Escape") {
-        if (showCommandPalette) setShowCommandPalette(false);
+        if (isMiniPlayer) toggleMiniPlayer();
+        else if (devicePopoverAnchor) setDevicePopoverAnchor(null);
+        else if (showCommandPalette) setShowCommandPalette(false);
         else if (contextMenu) setContextMenu(null);
         else if (artistPickerTrack) setArtistPickerTrack(null);
         else if (showArtistBioModal) setShowArtistBioModal(false);
@@ -1075,24 +1854,49 @@ export default function App() {
         else if (showFullLyrics) setShowFullLyrics(false);
         else if (routeStack.length > 1) popRoute();
         else if (isFullscreen) toggleFullscreen();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      } else if ((e.ctrlKey || e.metaKey) && keyLower === "k") {
         e.preventDefault();
+        if (isMiniPlayer) return;
         setShowCommandPalette((v) => !v);
-      } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
+      } else if (e.ctrlKey && keyLower === "f") {
         e.preventDefault();
+        if (isMiniPlayer) return;
         setShowFullLyrics(false);
         setActiveTab("search");
         setRouteStack([{ kind: "tab" }]);
         searchInputRef.current?.focus();
-      } else if (!isInput && e.code === "Space") {
+      } else if (e.ctrlKey && keyLower === "m") {
         e.preventDefault();
-        togglePlayPause();
+        toggleMute();
       } else if (e.ctrlKey && e.key === "ArrowRight") {
         e.preventDefault();
         playNext();
       } else if (e.ctrlKey && e.key === "ArrowLeft") {
         e.preventDefault();
         playPrevious();
+      } else if (!isInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.code === "Space") {
+          e.preventDefault();
+          togglePlayPause();
+        } else if (keyLower === "m") {
+          e.preventDefault();
+          toggleMute();
+        } else if (keyLower === "l" && currentTrack && !isMiniPlayer) {
+          e.preventDefault();
+          setShowFullLyrics((v) => !v);
+        } else if (e.key === "ArrowRight" && currentTrack) {
+          e.preventDefault();
+          seekToMs(latestPositionMsRef.current + 5000);
+        } else if (e.key === "ArrowLeft" && currentTrack) {
+          e.preventDefault();
+          seekToMs(latestPositionMsRef.current - 5000);
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          handleVolumeUpdate(volume + 0.05);
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          handleVolumeUpdate(volume - 0.05);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1100,17 +1904,25 @@ export default function App() {
   }, [
     artistPickerTrack,
     contextMenu,
+    currentTrack,
+    devicePopoverAnchor,
+    handleVolumeUpdate,
     isFullscreen,
+    isMiniPlayer,
     playNext,
     playPrevious,
     popRoute,
     routeStack.length,
+    seekToMs,
     showArtistBioModal,
     showCommandPalette,
     showFullLyrics,
     showSettingsModal,
     toggleFullscreen,
+    toggleMiniPlayer,
+    toggleMute,
     togglePlayPause,
+    volume,
   ]);
 
   // Command Palette (Ctrl + K) live search debounce
@@ -1229,9 +2041,16 @@ export default function App() {
         ? library.favorites.filter((t) => t.id !== track.id)
         : [track, ...library.favorites];
       persistLibrary({ ...library, favorites: nextFavs });
+      if (accountSession) {
+        if (exists) {
+          invoke("account_remove_favorite", { trackId: track.id }).catch(() => {});
+        } else {
+          invoke("account_save_favorite", { track }).catch(() => {});
+        }
+      }
       showToast(exists ? "Dihapus dari Liked Bangers" : "Disimpan ke Liked Bangers");
     },
-    [library, persistLibrary, showToast]
+    [accountSession, library, persistLibrary, showToast]
   );
 
   const selectTab = useCallback((tab: NavTab) => {
@@ -1384,34 +2203,122 @@ export default function App() {
         ? library.saved_albums.filter((a) => a.id !== album.id)
         : [album, ...library.saved_albums];
       persistLibrary({ ...library, saved_albums: next });
+      if (accountSession) {
+        if (exists) {
+          invoke("account_remove_album", { albumId: album.id }).catch(() => {});
+        } else {
+          invoke("account_save_album", { album }).catch(() => {});
+        }
+      }
       showToast(exists ? "Album dihapus dari Library" : "Album disimpan ke Library");
     },
-    [library, persistLibrary, showToast]
+    [accountSession, library, persistLibrary, showToast]
   );
 
-  const handleVolumeUpdate = useCallback(
-    (newVol: number) => {
-      const clamped = Math.max(0, Math.min(1, newVol));
-      setVolume(clamped);
-      setIsMuted(clamped === 0);
-      if (audioRef.current) {
-        if (audioFadeRef.current.isPausing) {
-          audioFadeRef.current.cancel();
-          audioRef.current.pause();
-        } else {
-          audioFadeRef.current.cancel();
+  const handleUpdatePlaylist = useCallback(
+    async (
+      playlistId: string,
+      patch: { name?: string; description?: string; image?: string | null }
+    ) => {
+      const currentPl = libraryRef.current.playlists.find((p) => p.id === playlistId);
+      if (!currentPl) return;
+      if (accountSession && isCloudPlaylistId(playlistId)) {
+        try {
+          await invoke("account_update_playlist", {
+            playlistId,
+            name: patch.name ?? null,
+            description: patch.description ?? null,
+            image: patch.image ?? null,
+            clearImage: patch.image === null,
+          });
+        } catch (err) {
+          showToast(String(err));
+          return;
         }
-        audioRef.current.volume = clamped;
       }
-      persistSettings({ ...settings, playerVolume: clamped });
+      const updatedPl: Playlist = {
+        ...currentPl,
+        name: patch.name ?? currentPl.name,
+        description: patch.description !== undefined ? patch.description || null : currentPl.description,
+        coverImage: patch.image !== undefined ? patch.image : currentPl.coverImage,
+      };
+      persistLibrary({
+        ...libraryRef.current,
+        playlists: libraryRef.current.playlists.map((p) => (p.id === playlistId ? updatedPl : p)),
+      });
+      setRouteStack((prev) =>
+        prev.map((r) =>
+          r.kind === "playlist" && r.isLocal && r.playlist.id === playlistId
+            ? { ...r, playlist: updatedPl }
+            : r
+        )
+      );
+      showToast("Metadata playlist diperbarui");
     },
-    [persistSettings, settings]
+    [accountSession, persistLibrary, showToast]
   );
 
-  useEffect(() => () => audioFadeRef.current.cancel(), []);
+  const handleReorderPlaylistTracks = useCallback(
+    async (playlistId: string, fromIndex: number, toIndex: number) => {
+      const currentPl = libraryRef.current.playlists.find((p) => p.id === playlistId);
+      if (!currentPl) return;
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= currentPl.tracks.length ||
+        toIndex >= currentPl.tracks.length ||
+        fromIndex === toIndex
+      ) {
+        return;
+      }
+      const nextTracks = [...currentPl.tracks];
+      const [moved] = nextTracks.splice(fromIndex, 1);
+      nextTracks.splice(toIndex, 0, moved);
+      const updatedPl: Playlist = { ...currentPl, tracks: nextTracks };
+      persistLibrary({
+        ...libraryRef.current,
+        playlists: libraryRef.current.playlists.map((p) => (p.id === playlistId ? updatedPl : p)),
+      });
+      setRouteStack((prev) =>
+        prev.map((r) =>
+          r.kind === "playlist" && r.isLocal && r.playlist.id === playlistId
+            ? { ...r, playlist: updatedPl }
+            : r
+        )
+      );
+      if (accountSession && isCloudPlaylistId(playlistId)) {
+        const insertBefore = toIndex > fromIndex ? toIndex + 1 : toIndex;
+        invoke("account_reorder_playlist_tracks", {
+          playlistId,
+          rangeStart: fromIndex,
+          rangeLength: 1,
+          insertBefore,
+        }).catch((err) => showToast(String(err)));
+      }
+    },
+    [accountSession, persistLibrary, showToast]
+  );
+
+  remoteCmdHandlersRef.current = {
+    togglePlayPause,
+    playNext,
+    playPrevious,
+    seekToMs,
+    handleVolumeUpdate,
+    pushAccountPlayerState,
+  };
+
+  useEffect(
+    () => () => {
+      audioFadeRef.current.cancel();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    },
+    []
+  );
 
   useEffect(() => {
     setScrubMs(null);
+    lastPrefetchedTrackIdRef.current = null;
   }, [currentTrack?.id]);
 
   const displayPositionMs = scrubMs ?? positionMs;
@@ -1433,6 +2340,16 @@ export default function App() {
         const dur = e.currentTarget.duration * 1000;
         if (Number.isFinite(dur) && dur > 0) {
           setDurationMs(dur);
+          // Preload next track stream URL ~15s before current track ends for instant transitions
+          if (dur > 20000 && dur - curMs <= 15000) {
+            const nextTrack =
+              queueRef.current[queueIndexRef.current + 1] ??
+              (repeatMode === "ALL" ? queueRef.current[0] : null);
+            if (nextTrack && nextTrack.id !== lastPrefetchedTrackIdRef.current) {
+              lastPrefetchedTrackIdRef.current = nextTrack.id;
+              prefetchTrackStream(nextTrack);
+            }
+          }
         }
         // Record recent & play count after 3s of playback
         if (!spinRecordedRef.current && currentTrack && curMs >= 3000) {
@@ -1446,6 +2363,14 @@ export default function App() {
             [currentTrack.id]: (library.counts[currentTrack.id] || 0) + 1,
           };
           persistLibrary({ ...library, recent: nextRecent, counts: nextCounts });
+          if (accountSession) {
+            const playedAt = Math.floor(Date.now() / 1000);
+            invoke("account_record_history", {
+              eventId: `${currentTrack.id}-${playedAt}`,
+              track: currentTrack,
+              playedAt,
+            }).catch(() => {});
+          }
         }
       }}
       onLoadedMetadata={(e) => {
@@ -1475,15 +2400,53 @@ export default function App() {
     />
   );
 
+  const isRemoteDeviceActive = Boolean(
+    accountSession &&
+      accountPlayer?.state &&
+      accountPlayer.deviceId &&
+      accountPlayer.deviceId !== accountSession.deviceId
+  );
+
+  const toggleDevicePopover = useCallback(
+    (anchor: "top" | "bottom", e: React.MouseEvent) => {
+      e.stopPropagation();
+      const willOpen = devicePopoverAnchor !== anchor;
+      setDevicePopoverAnchor(willOpen ? anchor : null);
+      if (willOpen && accountSession) {
+        refreshAccountDevicesAndPlayer();
+      }
+    },
+    [accountSession, devicePopoverAnchor, refreshAccountDevicesAndPlayer]
+  );
+
   return (
     <div
       className="app-shell"
       onClick={() => {
         if (contextMenu) setContextMenu(null);
+        if (devicePopoverAnchor) setDevicePopoverAnchor(null);
       }}
     >
       {audioElement}
 
+      {isMiniPlayer ? (
+        <MiniPlayer
+          currentTrack={currentTrack}
+          isPlaying={isPlaying}
+          positionMs={displayPositionMs}
+          durationMs={durationMs}
+          isMuted={isMuted}
+          volume={volume}
+          lyricsData={lyricsData}
+          onTogglePlayPause={togglePlayPause}
+          onPrevious={playPrevious}
+          onNext={playNext}
+          onSeek={seekToMs}
+          onToggleMute={toggleMute}
+          onExitMiniPlayer={toggleMiniPlayer}
+        />
+      ) : (
+        <>
       {/* Global Top Bar */}
       <header className="desktop-topbar">
         <div className="topbar-left">
@@ -1575,13 +2538,47 @@ export default function App() {
         </div>
 
         <div className="topbar-right">
+          <div className="device-connect-wrap">
+            <button
+              className={`topbar-circle-btn ${
+                devicePopoverAnchor === "top" || isRemoteDeviceActive ? "active" : ""
+              }`}
+              onClick={(e) => toggleDevicePopover("top", e)}
+              title="Hubungkan ke perangkat"
+              aria-label="Hubungkan ke perangkat"
+            >
+              <MonitorSpeaker size={17} />
+              {isRemoteDeviceActive && <span className="device-connect-live-dot" />}
+            </button>
+            {devicePopoverAnchor === "top" && (
+              <DeviceConnectPopover
+                anchor="top"
+                session={accountSession}
+                devices={accountDevices}
+                player={accountPlayer}
+                isLocallyPlaying={isPlaying}
+                onRefresh={() => refreshAccountDevicesAndPlayer()}
+                onTransfer={handleAccountTransferDevice}
+                onResumeHere={handleAccountResumeHere}
+                onSendCommand={handleAccountSendCommand}
+                onOpenAccount={() => selectTab("profile")}
+                onClose={() => setDevicePopoverAnchor(null)}
+              />
+            )}
+          </div>
           <button
             className="topbar-circle-btn"
+            style={{ position: "relative" }}
             onClick={() => setShowSettingsModal(true)}
-            title="Pengaturan Desktop"
+            title={
+              updateInfo?.hasUpdate
+                ? `Pengaturan Desktop • Update v${updateInfo.latestVersion} tersedia`
+                : "Pengaturan Desktop"
+            }
             aria-label="Pengaturan Desktop"
           >
             <Settings size={17} />
+            {updateInfo?.hasUpdate && <span className="device-connect-live-dot" />}
           </button>
           <button
             className={`topbar-avatar-btn ${activeTab === "profile" && currentRoute.kind === "tab" ? "active" : ""}`}
@@ -1590,7 +2587,7 @@ export default function App() {
             aria-label={`Profil ${profileName}`}
           >
             <img
-              src={buildNotionistsAvatarUrl(profileName)}
+              src={resolveAccountAvatarUrl(accountSession, profileName)}
               alt={profileName}
             />
           </button>
@@ -1688,6 +2685,8 @@ export default function App() {
               playTrack={playTrack}
               setContextMenu={setContextMenu}
               onArtistClick={openTrackArtist}
+              onUpdatePlaylist={handleUpdatePlaylist}
+              onReorderPlaylistTracks={handleReorderPlaylistTracks}
             />
           )}
 
@@ -1770,8 +2769,30 @@ export default function App() {
               profileName={profileName}
               currentTrack={currentTrack}
               downloadsCount={downloads.length}
-              onUpdateProfileName={updateProfileName}
+              onUpdateProfileName={handleUpdateProfileName}
+              onUpdateProfileAvatarSeed={handleUpdateProfileAvatarSeed}
+              onUploadProfileAvatar={handleUploadProfileAvatar}
+              onDeleteProfileAvatar={handleDeleteProfileAvatar}
               onOpenLibrary={() => selectTab("library")}
+              accountSession={accountSession}
+              accountStats={accountStats}
+              defaultDeviceName={defaultDeviceName}
+              accountDevices={accountDevices}
+              accountPlayer={accountPlayer}
+              isAccountSyncing={isAccountSyncing}
+              onAccountLogin={handleAccountLogin}
+              onAccountRegister={handleAccountRegister}
+              onAccountLogout={handleAccountLogout}
+              onAccountSync={() => syncAccountLibrary(false)}
+              onAccountRefreshDevices={refreshAccountDevicesAndPlayer}
+              onAccountResumeHere={handleAccountResumeHere}
+              onAccountTransferDevice={handleAccountTransferDevice}
+              onAccountSendCommand={handleAccountSendCommand}
+              onAccountRenameDevice={handleAccountRenameDevice}
+              onAccountRevokeDevice={handleAccountRevokeDevice}
+              onAccountChangePassword={handleAccountChangePassword}
+              onAccountDeleteAccount={handleAccountDeleteAccount}
+              onPlayTrack={playTrack}
             />
           )}
             </>
@@ -1829,6 +2850,7 @@ export default function App() {
             onRefreshRadio={() => startSongRadio(currentTrack)}
             onPlayQueueIndex={(index) => loadAndPlayQueueIndex(queue, index, 0, true)}
             onRemoveQueueIndex={removeFromQueue}
+            onReorderQueue={reorderQueue}
           />
         )}
       </div>
@@ -2001,6 +3023,35 @@ export default function App() {
               <Timer size={15} />
             </button>
 
+            <div className="device-connect-wrap">
+              <button
+                className={`icon-btn bottom-bar-icon-btn ${
+                  devicePopoverAnchor === "bottom" || isRemoteDeviceActive ? "active" : ""
+                }`}
+                onClick={(e) => toggleDevicePopover("bottom", e)}
+                title="Hubungkan ke perangkat"
+                aria-label="Hubungkan ke perangkat"
+              >
+                <MonitorSpeaker size={15} />
+                {isRemoteDeviceActive && <span className="device-connect-live-dot" />}
+              </button>
+              {devicePopoverAnchor === "bottom" && (
+                <DeviceConnectPopover
+                  anchor="bottom"
+                  session={accountSession}
+                  devices={accountDevices}
+                  player={accountPlayer}
+                  isLocallyPlaying={isPlaying}
+                  onRefresh={() => refreshAccountDevicesAndPlayer()}
+                  onTransfer={handleAccountTransferDevice}
+                  onResumeHere={handleAccountResumeHere}
+                  onSendCommand={handleAccountSendCommand}
+                  onOpenAccount={() => selectTab("profile")}
+                  onClose={() => setDevicePopoverAnchor(null)}
+                />
+              )}
+            </div>
+
             <div
               className="bottom-volume-group"
               onWheel={(e) => {
@@ -2025,36 +3076,22 @@ export default function App() {
               </div>
               <button
                 className="icon-btn bottom-bar-icon-btn"
-                onClick={() => {
-                  const audioEl = audioRef.current;
-                  if (isMuted || volume === 0) {
-                    const nextVol = volume > 0 ? volume : 0.8;
-                    if (volume === 0) setVolume(nextVol);
-                    setIsMuted(false);
-                    if (audioEl && !audioFadeRef.current.isPausing) {
-                      if (audioEl.paused) {
-                        audioEl.volume = nextVol;
-                      } else {
-                        audioFadeRef.current.fadeTo(audioEl, nextVol, 160);
-                      }
-                    }
-                  } else {
-                    setIsMuted(true);
-                    if (audioEl && !audioFadeRef.current.isPausing) {
-                      if (audioEl.paused) {
-                        audioEl.volume = 0;
-                      } else {
-                        audioFadeRef.current.fadeTo(audioEl, 0, 160);
-                      }
-                    }
-                  }
-                }}
-                title={`Volume ${Math.round((isMuted ? 0 : volume) * 100)}% (Klik mute / Scroll)`}
+                onClick={toggleMute}
+                title={`Volume ${Math.round((isMuted ? 0 : volume) * 100)}% (M / Klik mute / Scroll)`}
                 aria-label="Mute volume"
               >
                 {isMuted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
               </button>
             </div>
+
+            <button
+              className={`icon-btn bottom-bar-icon-btn ${isMiniPlayer ? "active" : ""}`}
+              onClick={toggleMiniPlayer}
+              title="Mini Player (Always on Top)"
+              aria-label="Mini Player"
+            >
+              <PictureInPicture2 size={15} />
+            </button>
 
             <button
               className={`icon-btn bottom-bar-icon-btn ${isFullscreen ? "active" : ""}`}
@@ -2216,11 +3253,19 @@ export default function App() {
           settings={settings}
           discordStatus={discordStatus}
           dataDirPath={dataDirPath}
+          updateInfo={updateInfo}
+          isCheckingUpdate={isCheckingUpdate}
+          updateError={updateError}
           onClose={() => setShowSettingsModal(false)}
-          onSettingsChange={persistSettings}
+          onSettingsChange={(next) => {
+            persistSettings(next);
+            if (next.eqEnabled) {
+              ensureWebAudioChain(next.audioNormalization, true, next.eqBands);
+            }
+          }}
           onNormalization={(enabled) => {
             persistSettings({ ...settings, audioNormalization: enabled });
-            ensureWebAudioChain(enabled);
+            ensureWebAudioChain(enabled, Boolean(settings.eqEnabled), settings.eqBands);
           }}
           onClearCache={async () => {
             try {
@@ -2229,6 +3274,10 @@ export default function App() {
             } catch {
               showToast("Gagal membersihkan cache. Coba lagi.");
             }
+          }}
+          onCheckUpdate={() => handleCheckUpdate(false)}
+          onOpenExternalUrl={(url) => {
+            invoke("open_external_url", { url }).catch((err) => showToast(String(err)));
           }}
         />
       )}
@@ -2275,21 +3324,28 @@ export default function App() {
                     color: "#0a0a0c",
                     fontWeight: 700,
                   }}
-                  onClick={() => {
+                  onClick={async () => {
                     const name = newPlaylistName.trim();
                     if (!name) return;
-                    const newPl: Playlist = {
+                    let newPl: Playlist = {
                       id: `pl-${Date.now()}`,
                       name,
                       tracks: [],
                     };
+                    if (accountSession) {
+                      try {
+                        newPl = await invoke<Playlist>("account_create_playlist", { name });
+                      } catch (err) {
+                        showToast(`Playlist lokal dibuat (cloud gagal: ${String(err)})`);
+                      }
+                    }
                     persistLibrary({
-                      ...library,
-                      playlists: [newPl, ...library.playlists],
+                      ...libraryRef.current,
+                      playlists: [newPl, ...libraryRef.current.playlists],
                     });
                     setNewPlaylistName("");
                     setShowCreatePlaylistModal(false);
-                    showToast(`Playlist "${name}" dibuat`);
+                    showToast(`Playlist "${newPl.name}" dibuat`);
                   }}
                 >
                   Simpan
@@ -2435,6 +3491,19 @@ export default function App() {
                           : p
                       );
                       persistLibrary({ ...library, playlists: nextPlaylists });
+                      if (accountSession && isCloudPlaylistId(pl.id)) {
+                        if (exists) {
+                          invoke("account_remove_playlist_track", {
+                            playlistId: pl.id,
+                            trackId: addToPlaylistTrack.id,
+                          }).catch(() => {});
+                        } else {
+                          invoke("account_add_playlist_track", {
+                            playlistId: pl.id,
+                            track: addToPlaylistTrack,
+                          }).catch(() => {});
+                        }
+                      }
                       setAddToPlaylistTrack(null);
                       showToast(
                         exists
@@ -2951,6 +4020,16 @@ export default function App() {
                   className="cmd-item"
                   onClick={() => {
                     setShowCommandPalette(false);
+                    toggleMiniPlayer();
+                  }}
+                >
+                  <PictureInPicture2 size={15} />
+                  <span style={{ flex: 1 }}>Mode Mini Player (Always on Top)</span>
+                </button>
+                <button
+                  className="cmd-item"
+                  onClick={() => {
+                    setShowCommandPalette(false);
                     setShowSettingsModal(true);
                   }}
                 >
@@ -2962,13 +4041,28 @@ export default function App() {
           </div>
         </div>
       )}
+        </>
+      )}
 
       {/* TOAST NOTIFICATION */}
-      {toastMsg && (
+      {toastState && (
         <div className="toast-container">
           <div className="toast-pill">
             <CheckCircle2 size={15} color="var(--primary)" />
-            <span>{toastMsg}</span>
+            <span>{toastState.message}</span>
+            {toastState.actionLabel && toastState.onAction && (
+              <button
+                type="button"
+                className="toast-action-btn"
+                onClick={() => {
+                  const fn = toastState.onAction;
+                  setToastState(null);
+                  fn?.();
+                }}
+              >
+                {toastState.actionLabel}
+              </button>
+            )}
           </div>
         </div>
       )}

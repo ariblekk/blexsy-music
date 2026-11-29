@@ -231,6 +231,13 @@ object InnerTubeService {
         }
     }
 
+    fun cachedVideoIdFor(track: Track): String? {
+        val cacheKey = "${track.displayTitle}|${track.artist}".lowercase()
+        return videoIdCache[cacheKey]
+            ?: track.youtubeId?.takeIf { it.isNotBlank() && it.length == 11 }
+            ?: track.id.takeIf { it.length == 11 && !it.contains("-") }
+    }
+
     /**
      * Search songs directly via YouTube Music InnerTube API (WEB_REMIX).
      * Filters out non-audio YouTube videos (OMV, live clips, UGC, fan uploads)

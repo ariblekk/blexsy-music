@@ -2,8 +2,12 @@ package com.blek.blexsy.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
+import com.blek.blexsy.BuildConfig
 import com.blek.blexsy.R
+import com.blek.blexsy.data.AppUpdateChecker
+import com.blek.blexsy.data.AppUpdateInfo
 import androidx.compose.ui.res.stringResource
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -22,9 +26,13 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import com.blek.blexsy.data.BlexsyAccountManager
+import com.blek.blexsy.data.BlexsyAccountPlayerSnapshot
+import com.blek.blexsy.data.BlexsyAccountRules
 import com.blek.blexsy.data.BlexsyApiClient
+import com.blek.blexsy.data.InnerTubeService
 import com.blek.blexsy.data.LibraryRepository
-import com.blek.blexsy.data.SpotifyAuthManager
+import com.blek.blexsy.data.RemotePlaybackAction
 import com.blek.blexsy.data.SpotifyBrowseCategory
 import com.blek.blexsy.data.SpotifyMetadata
 import com.blek.blexsy.model.ArtistSummary
@@ -36,6 +44,11 @@ import com.blek.blexsy.model.Track
 import com.blek.blexsy.model.TrackCredits
 import com.blek.blexsy.model.isCatalogArtistId
 import com.blek.blexsy.player.BlexsyAudioPlayer
+import com.blek.blexsy.player.PlaybackRepeatMode
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -105,16 +118,15 @@ fun HomeScreen(
         (favorites + playlists.flatMap { it.tracks }).distinctBy { it.id }
     }
 
-    val madeForYouPlaylists by SpotifyAuthManager.madeForYouPlaylists.collectAsState()
-    val followedSpotifyArtists by SpotifyAuthManager.followedArtists.collectAsState()
-    val savedSpotifyAlbums by SpotifyAuthManager.savedAlbums.collectAsState()
+    val followedArtists by library.followedArtists.collectAsState()
+    val savedAlbums by library.savedAlbums.collectAsState()
 
     val localAccountLabel = stringResource(R.string.profile_local_account)
     val likedBangersTitle = stringResource(R.string.library_liked_bangers)
 
     // Favorite artists on Home strictly shows artists the user followed.
-    val favoriteArtistList = remember(followedSpotifyArtists) {
-        followedSpotifyArtists.distinctBy { it.id }
+    val favoriteArtistList = remember(followedArtists) {
+        followedArtists.distinctBy { it.id }
     }
     val collectionPlaylists = remember(playlists, favorites, likedBangersTitle) {
         buildList {
@@ -144,22 +156,28 @@ fun HomeScreen(
     var creditsData by remember { mutableStateOf<TrackCredits?>(null) }
     var isLoadingCredits by remember { mutableStateOf(false) }
 
-    // User profile state & linked Spotify session
+    // User profile state & linked Blexsy Cloud Account session
     LaunchedEffect(context) {
-        SpotifyAuthManager.init(context)
+        BlexsyAccountManager.init(context)
     }
-    val spotifySession by SpotifyAuthManager.session.collectAsState()
+    val blexsyAccountSession by BlexsyAccountManager.session.collectAsState()
     var userName by remember { mutableStateOf(initialUserName) }
     var userEmail by remember { mutableStateOf(localAccountLabel) }
     var userTotalSpins by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(spotifySession?.userId, spotifySession?.displayName) {
-        val sess = spotifySession
-        if (sess != null) {
-            userName = sess.displayName
-            userEmail = sess.email ?: "Spotify • @${sess.userId}"
-            // Auto-sync with Spotify in the background on every app launch while showing cached data immediately
-            SpotifyAuthManager.syncLibrary(library, context)
+    LaunchedEffect(
+        blexsyAccountSession?.userId,
+        blexsyAccountSession?.username,
+        blexsyAccountSession?.name
+    ) {
+        val cloud = blexsyAccountSession
+        if (cloud != null) {
+            userName = cloud.displayName
+            userEmail = "@${cloud.username} • ${cloud.deviceName}"
+            BlexsyAccountManager.syncLibrary(library)
+        } else {
+            userName = initialUserName
+            userEmail = localAccountLabel
         }
     }
 
@@ -172,7 +190,18 @@ fun HomeScreen(
     var isImportingSpotify by remember { mutableStateOf(false) }
     var showPlaylistOptionsSheet by remember { mutableStateOf(false) }
     var showProfileOptionsSheet by remember { mutableStateOf(false) }
+    var showDeviceConnectSheet by remember { mutableStateOf(false) }
+    var availableAppUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showLogoutConfirmDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        AppUpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+            .onSuccess { info ->
+                if (info.hasUpdate) {
+                    availableAppUpdate = info
+                }
+            }
+    }
     var isHomeRefreshing by remember { mutableStateOf(false) }
 
     fun refreshAllData(forceRefresh: Boolean = false) {
@@ -182,8 +211,8 @@ fun HomeScreen(
         scope.launch {
             if (forceRefresh) {
                 runCatching { api.clearHomeFeedCache() }
-                if (SpotifyAuthManager.session.value != null) {
-                    launch { SpotifyAuthManager.syncLibrary(library, context) }
+                if (BlexsyAccountManager.session.value != null) {
+                    launch { BlexsyAccountManager.syncLibrary(library) }
                 }
             }
             if (tracks.isEmpty()) isLoadingHome = true
@@ -218,12 +247,12 @@ fun HomeScreen(
             withTimeoutOrNull(8_000) { feed.joinAll() }
             isLoadingHome = false
 
-            // Profile bits are local-only unless Spotify account is linked.
+            // Profile bits are local-only unless Blexsy cloud account is linked.
             userTotalSpins = playCounts.values.sum()
-            val activeSp = SpotifyAuthManager.session.value
-            if (activeSp != null) {
-                userName = activeSp.displayName
-                userEmail = activeSp.email ?: "Spotify • @${activeSp.userId}"
+            val activeCloud = BlexsyAccountManager.session.value
+            if (activeCloud != null) {
+                userName = activeCloud.displayName
+                userEmail = "@${activeCloud.username} • ${activeCloud.deviceName}"
             } else {
                 userEmail = localAccountLabel
             }
@@ -257,6 +286,222 @@ fun HomeScreen(
 
     val activeTrack by player.currentTrack.collectAsState()
     val isPlaying by player.isPlaying.collectAsState()
+    var yieldedToRemote by remember { mutableStateOf(false) }
+    var localClaimUntilMs by remember { mutableStateOf(0L) }
+    var prevRemotePlayer by remember { mutableStateOf<BlexsyAccountPlayerSnapshot?>(null) }
+
+    val handleResumeRemotePlayback: (BlexsyAccountPlayerSnapshot) -> Unit = { snap ->
+        val state = snap.state
+        if (state != null) {
+            yieldedToRemote = false
+            localClaimUntilMs = System.currentTimeMillis() + 6_000L
+            prevRemotePlayer = snap
+            val trackWithYt = if (state.youtubeId.isNotBlank() && state.track.youtubeId.isNullOrBlank()) {
+                state.track.copy(youtubeId = state.youtubeId)
+            } else {
+                state.track
+            }
+            val handoffQueue = if (state.queue.isNotEmpty()) {
+                listOf(trackWithYt) + state.queue.filterNot { it.id == trackWithYt.id }
+            } else {
+                listOf(trackWithYt)
+            }
+            val seekTargetMs = BlexsyAccountRules.computeSyncedPositionMs(snap)
+            player.play(trackWithYt, handoffQueue)
+            scope.launch {
+                val myDevId = BlexsyAccountManager.session.value?.deviceId
+                if (!myDevId.isNullOrBlank() && snap.deviceId != myDevId) {
+                    BlexsyAccountManager.transferPlayback(myDevId).onSuccess { updated ->
+                        prevRemotePlayer = updated
+                    }
+                }
+                if (seekTargetMs > 1_500L) {
+                    delay(1_200L)
+                    player.seekTo(seekTargetMs)
+                }
+            }
+        }
+    }
+
+    fun applyRemotePlayerSnapshot(snap: BlexsyAccountPlayerSnapshot) {
+        val prev = prevRemotePlayer
+        prevRemotePlayer = snap
+        val myDevId = BlexsyAccountManager.session.value?.deviceId ?: return
+        if (System.currentTimeMillis() < localClaimUntilMs) return
+
+        val action = BlexsyAccountRules.decideRemotePlaybackAction(
+            myDeviceId = myDevId,
+            isLocallyPlaying = player.isPlaying.value,
+            prevSnapshot = prev,
+            nextSnapshot = snap,
+            lastPushedRevision = BlexsyAccountManager.lastPushedRevision
+        )
+        when (action) {
+            RemotePlaybackAction.PAUSE_YIELD -> {
+                yieldedToRemote = true
+                player.pause()
+                val devName = BlexsyAccountManager.devices.value
+                    .firstOrNull { it.id == snap.deviceId }?.name ?: "perangkat lain"
+                Toast.makeText(context, "Dijeda — sedang diputar di $devName", Toast.LENGTH_SHORT).show()
+            }
+            RemotePlaybackAction.TAKEOVER_PLAY -> {
+                handleResumeRemotePlayback(snap)
+                val title = snap.state?.track?.displayTitle ?: "lagu"
+                Toast.makeText(context, "Melanjutkan \"$title\" di perangkat ini", Toast.LENGTH_SHORT).show()
+            }
+            RemotePlaybackAction.NONE -> Unit
+        }
+    }
+
+    // Live SSE event stream (/v1/me/events) for instant handoff, auto-pause, and remote commands
+    val handledCommandIds = remember { mutableSetOf<String>() }
+    LaunchedEffect(blexsyAccountSession?.token) {
+        if (blexsyAccountSession == null) {
+            prevRemotePlayer = null
+            yieldedToRemote = false
+            localClaimUntilMs = 0L
+            handledCommandIds.clear()
+            return@LaunchedEffect
+        }
+        launch {
+            BlexsyAccountManager.sessionRevoked.collect {
+                prevRemotePlayer = null
+                yieldedToRemote = false
+                Toast.makeText(context, "Sesi akun dicabut dari perangkat lain", Toast.LENGTH_SHORT).show()
+            }
+        }
+        launch {
+            BlexsyAccountManager.sseEvents.collect { ev ->
+                ev.player?.let { applyRemotePlayerSnapshot(it) }
+                if (ev.commands.isNotEmpty()) {
+                    var executedAny = false
+                    for (cmd in ev.commands) {
+                        if (!handledCommandIds.add(cmd.id)) continue
+                        if (handledCommandIds.size > 200) {
+                            handledCommandIds.clear()
+                            handledCommandIds.add(cmd.id)
+                        }
+                        when (cmd.commandType) {
+                            "play" -> if (!player.isPlaying.value) player.resume()
+                            "pause" -> if (player.isPlaying.value) player.pause()
+                            "next" -> player.next()
+                            "previous" -> player.previous()
+                            "seek" -> {
+                                val targetMs = cmd.value?.jsonPrimitive?.longOrNull
+                                if (targetMs != null) player.seekTo(targetMs.coerceAtLeast(0L))
+                            }
+                            "repeat" -> {
+                                val desired = when (cmd.value?.jsonPrimitive?.contentOrNull) {
+                                    "track" -> PlaybackRepeatMode.ONE
+                                    "context" -> PlaybackRepeatMode.ALL
+                                    else -> PlaybackRepeatMode.OFF
+                                }
+                                var guard = 0
+                                while (player.repeatMode.value != desired && guard < 3) {
+                                    player.toggleRepeat()
+                                    guard += 1
+                                }
+                            }
+                        }
+                        executedAny = true
+                        BlexsyAccountManager.ackPlayerCommandAsync(cmd.id)
+                    }
+                    if (executedAny) {
+                        delay(350L)
+                        val cur = player.currentTrack.value
+                        val ytId = cur?.youtubeId?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
+                            ?: cur?.let { InnerTubeService.cachedVideoIdFor(it) }
+                                ?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
+                        if (cur != null && ytId != null) {
+                            val repeatWire = when (player.repeatMode.value) {
+                                PlaybackRepeatMode.ONE -> "track"
+                                PlaybackRepeatMode.ALL -> "context"
+                                PlaybackRepeatMode.OFF -> "off"
+                            }
+                            BlexsyAccountManager.pushPlayerState(
+                                track = cur,
+                                youtubeId = ytId,
+                                positionMs = player.positionMs.value,
+                                playing = player.isPlaying.value,
+                                queue = player.queue.value,
+                                forceClaim = false,
+                                repeat = repeatWire
+                            )?.let { prevRemotePlayer = it }
+                        }
+                    }
+                }
+            }
+        }
+        // Low-frequency fallback polling (primary real-time updates arrive via SSE above)
+        while (true) {
+            delay(20_000L)
+            BlexsyAccountManager.refreshDevicesAndPlayer()
+            BlexsyAccountManager.remotePlayer.value?.let { applyRemotePlayerSnapshot(it) }
+        }
+    }
+
+    // Push playback state to Blexsy Cloud Account on track/play-state changes & periodic ticks
+    LaunchedEffect(blexsyAccountSession?.token, activeTrack?.id, activeTrack?.youtubeId, isPlaying) {
+        if (blexsyAccountSession == null) return@LaunchedEffect
+        val track = activeTrack ?: return@LaunchedEffect
+        if (!isPlaying && yieldedToRemote) return@LaunchedEffect
+        if (isPlaying) {
+            yieldedToRemote = false
+            localClaimUntilMs = System.currentTimeMillis() + 8_000L
+        }
+        val ytId = track.youtubeId?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
+            ?: InnerTubeService.cachedVideoIdFor(track)?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
+            ?: return@LaunchedEffect
+
+        val repeatWire = when (player.repeatMode.value) {
+            PlaybackRepeatMode.ONE -> "track"
+            PlaybackRepeatMode.ALL -> "context"
+            PlaybackRepeatMode.OFF -> "off"
+        }
+        val pushed = BlexsyAccountManager.pushPlayerState(
+            track = track,
+            youtubeId = ytId,
+            positionMs = player.positionMs.value,
+            playing = isPlaying,
+            queue = player.queue.value,
+            forceClaim = true,
+            repeat = repeatWire
+        )
+        localClaimUntilMs = 0L
+        if (pushed != null) {
+            prevRemotePlayer = pushed
+        }
+        if (isPlaying) {
+            while (true) {
+                delay(15_000L)
+                val cur = player.currentTrack.value ?: break
+                if (!player.isPlaying.value) break
+                val curYt = cur.youtubeId?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
+                    ?: InnerTubeService.cachedVideoIdFor(cur)?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
+                    ?: continue
+                val curRepeatWire = when (player.repeatMode.value) {
+                    PlaybackRepeatMode.ONE -> "track"
+                    PlaybackRepeatMode.ALL -> "context"
+                    PlaybackRepeatMode.OFF -> "off"
+                }
+                val hb = BlexsyAccountManager.pushPlayerState(
+                    track = cur,
+                    youtubeId = curYt,
+                    positionMs = player.positionMs.value,
+                    playing = true,
+                    queue = player.queue.value,
+                    forceClaim = false,
+                    repeat = curRepeatWire
+                )
+                if (hb?.conflict == true) {
+                    applyRemotePlayerSnapshot(hb)
+                    break
+                } else if (hb != null) {
+                    prevRemotePlayer = hb
+                }
+            }
+        }
+    }
 
     fun navigateTo(screen: BlexsyScreen) {
         screenStack = screenStack + screen
@@ -419,7 +664,7 @@ fun HomeScreen(
 
     val handleLogout: () -> Unit = {
         showProfileOptionsSheet = false
-        SpotifyAuthManager.logout()
+        BlexsyAccountManager.logout()
         library.signOut()
         userName = initialUserName
         userEmail = localAccountLabel
@@ -433,11 +678,15 @@ fun HomeScreen(
             onDismiss = { showProfileOptionsSheet = false },
             items = listOf(
                 ActionSheetItem(
-                    label = if (spotifySession != null) "Spotify Account (${spotifySession!!.displayName})" else "Connect Spotify (Cookie / Web)",
-                    icon = IcUser,
+                    label = if (blexsyAccountSession != null) {
+                        "Akun Blexsy (@${blexsyAccountSession!!.username})"
+                    } else {
+                        "Masuk / Daftar Akun Blexsy"
+                    },
+                    icon = IcSignIn,
                     onClick = {
                         showProfileOptionsSheet = false
-                        navigateTo(BlexsyScreen.Login)
+                        navigateTo(BlexsyScreen.Account)
                     }
                 ),
                 ActionSheetItem(
@@ -520,6 +769,9 @@ fun HomeScreen(
         }
     }
 
+    CompositionLocalProvider(
+        LocalOpenDeviceConnect provides { showDeviceConnectSheet = true }
+    ) {
     Row(
         modifier = Modifier
             .fillMaxSize()
@@ -550,13 +802,23 @@ fun HomeScreen(
             // Detail screens rendering
             if (screenStack.last() != BlexsyScreen.Main) {
                 when (val current = screenStack.last()) {
-                    is BlexsyScreen.Login -> {
-                        SpotifyLoginScreen(
+                    is BlexsyScreen.Account -> {
+                        BlexsyAccountScreen(
                             library = library,
                             onBack = ::popBack,
-                            onLoginSuccess = { name, emailOrHandle ->
-                                userName = name
-                                userEmail = emailOrHandle
+                            onResumeRemotePlayback = handleResumeRemotePlayback,
+                            onTransferredAway = {
+                                yieldedToRemote = true
+                                player.pause()
+                            },
+                            onSessionChanged = { sess ->
+                                if (sess != null) {
+                                    userName = sess.displayName
+                                    userEmail = "@${sess.username} • ${sess.deviceName}"
+                                } else {
+                                    userName = initialUserName
+                                    userEmail = localAccountLabel
+                                }
                             }
                         )
                     }
@@ -571,6 +833,8 @@ fun HomeScreen(
                                 onOpenArtist = { artistId -> navigateTo(BlexsyScreen.Artist(artistId)) },
                                 favorites = savedTracks,
                                 onToggleFavorite = ::handlePlusOrCheckTrack,
+                                followedArtists = followedArtists,
+                                onToggleFollowArtist = library::toggleFollowArtist,
                                 onTrackOptions = ::showTrackOptions,
                                 onExpandPlayer = { showFullPlayer = true },
                                 bottomNav = detailBottomNav
@@ -586,6 +850,8 @@ fun HomeScreen(
                             onOpenArtist = { artistId -> navigateTo(BlexsyScreen.Artist(artistId)) },
                             favorites = savedTracks,
                             onToggleFavorite = ::handlePlusOrCheckTrack,
+                            savedAlbums = savedAlbums,
+                            onToggleSaveAlbum = library::toggleSaveAlbum,
                             onTrackOptions = ::showTrackOptions,
                             onExpandPlayer = { showFullPlayer = true },
                             bottomNav = detailBottomNav
@@ -600,7 +866,8 @@ fun HomeScreen(
                             library = library,
                             onBack = ::popBack,
                             onLogout = handleLogout,
-                            onOpenLogin = { navigateTo(BlexsyScreen.Login) },
+                            onOpenBlexsyAccount = { navigateTo(BlexsyScreen.Account) },
+                            onResumeRemotePlayback = handleResumeRemotePlayback,
                             onOpenSettings = { navigateTo(BlexsyScreen.Settings) },
                             onOpenPlaylist = { p -> navigateTo(BlexsyScreen.PlaylistDetail(p, false)) },
                             onTrackOptions = ::showTrackOptions,
@@ -634,7 +901,8 @@ fun HomeScreen(
                         PlaylistDetailScreen(
                             title = livePlaylist.name,
                             imageUrl = livePlaylist.coverImage,
-                            description = "By ${if (isLocalPlaylist) userName else BlexsyThemeConfig.appName}",
+                            description = livePlaylist.description?.takeIf { it.isNotBlank() }
+                                ?: "By ${if (isLocalPlaylist) userName else BlexsyThemeConfig.appName}",
                             tracks = livePlaylist.tracks,
                             isLoading = false,
                             player = player,
@@ -644,6 +912,22 @@ fun HomeScreen(
                                     // Optimistic: the row disappears now, the server delete is queued.
                                     library.deletePlaylist(livePlaylist)
                                     popBack()
+                                }
+                            } else null,
+                            onEditPlaylist = if (isLocalPlaylist && livePlaylist.id != "liked-songs") {
+                                { name, desc, img ->
+                                    library.updatePlaylist(
+                                        playlistId = livePlaylist.id,
+                                        name = name,
+                                        description = desc,
+                                        image = img,
+                                        clearImage = img == null
+                                    )
+                                }
+                            } else null,
+                            onReorderTrack = if (isLocalPlaylist && livePlaylist.id != "liked-songs") {
+                                { fromIdx, toIdx ->
+                                    library.reorderPlaylistTracks(livePlaylist.id, fromIdx, toIdx)
                                 }
                             } else null,
                             favorites = savedTracks,
@@ -743,7 +1027,6 @@ fun HomeScreen(
                             favorites = favorites,
                             favoriteArtists = favoriteArtistList,
                             collectionPlaylists = collectionPlaylists,
-                            madeForYouPlaylists = madeForYouPlaylists,
                             dynamicSections = dynamicSections,
                             playCounts = playCounts,
                             activeTrack = activeTrack,
@@ -811,8 +1094,8 @@ fun HomeScreen(
                     isLoading = isLoadingHome,
                     favorites = favorites,
                     playlists = playlists,
-                    savedAlbums = savedSpotifyAlbums,
-                    followedArtists = followedSpotifyArtists,
+                    savedAlbums = savedAlbums,
+                    followedArtists = followedArtists,
                     onOpenLiked = {
                         navigateTo(
                             BlexsyScreen.PlaylistDetail(
@@ -838,7 +1121,8 @@ fun HomeScreen(
                     library = library,
                     onBack = {},
                     onLogout = handleLogout,
-                    onOpenLogin = { navigateTo(BlexsyScreen.Login) },
+                    onOpenBlexsyAccount = { navigateTo(BlexsyScreen.Account) },
+                    onResumeRemotePlayback = handleResumeRemotePlayback,
                     onOpenSettings = { navigateTo(BlexsyScreen.Settings) },
                     onOpenPlaylist = { p -> navigateTo(BlexsyScreen.PlaylistDetail(p, false)) },
                     onTrackOptions = ::showTrackOptions,
@@ -868,6 +1152,22 @@ fun HomeScreen(
                         else Modifier
                     ),
                 actions = {
+                    val blexsyRemote by BlexsyAccountManager.remotePlayer.collectAsState()
+                    val isRemoteActive = blexsyAccountSession != null &&
+                        blexsyRemote?.state != null &&
+                        !blexsyRemote?.deviceId.isNullOrBlank() &&
+                        blexsyRemote?.deviceId != blexsyAccountSession?.deviceId
+                    IconButton(
+                        onClick = { showDeviceConnectSheet = true },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = IcMonitorSpeaker,
+                            contentDescription = "Hubungkan ke perangkat",
+                            tint = if (isRemoteActive) BlexsyColors.Primary else BlexsyColors.TextPrimary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
                     when (selectedTab) {
                         2 -> IconButton(
                             onClick = {
@@ -979,6 +1279,28 @@ fun HomeScreen(
 
             }
         }
+    }
+    }
+
+    if (showDeviceConnectSheet) {
+        DeviceConnectBottomSheet(
+            onDismiss = { showDeviceConnectSheet = false },
+            onResumeRemotePlayback = handleResumeRemotePlayback,
+            onTransferredAway = {
+                yieldedToRemote = true
+                player.pause()
+            },
+            onOpenAccount = {
+                navigateTo(BlexsyScreen.Account)
+            }
+        )
+    }
+
+    if (availableAppUpdate != null) {
+        AppUpdateAvailableDialog(
+            info = availableAppUpdate!!,
+            onDismiss = { availableAppUpdate = null }
+        )
     }
 
     // Full Player Modal

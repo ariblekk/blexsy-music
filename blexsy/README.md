@@ -34,6 +34,9 @@ and playback all live in that module; the audio player is backed by Media3 ExoPl
 # Build the debug APK
 ./gradlew :app:assembleDebug
 
+# Build per-ABI release APKs (armeabi-v7a, arm64-v8a, x86, x86_64) + universal APK
+./gradlew :app:assembleRelease -PsplitAbi
+
 # Install on a connected device/emulator
 ./gradlew :app:installDebug
 
@@ -43,8 +46,7 @@ and playback all live in that module; the audio player is backed by Media3 ExoPl
 
 On Windows use `gradlew.bat` instead of `./gradlew`.
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. You can also open
-the project in Android Studio and run the `app` configuration.
+Without `-PsplitAbi`, Gradle produces a single universal APK (`app/build/outputs/apk/debug/app-debug.apk`). With `-PsplitAbi`, split APKs per ABI plus a universal APK are written under `app/build/outputs/apk/<variant>/`. You can also open the project in Android Studio and run the `app` configuration.
 
 ## Stack
 

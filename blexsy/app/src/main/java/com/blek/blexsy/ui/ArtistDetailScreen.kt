@@ -44,7 +44,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.blek.blexsy.data.BlexsyApiClient
-import com.blek.blexsy.data.SpotifyAuthManager
 import com.blek.blexsy.model.AlbumSummary
 import com.blek.blexsy.model.ArtistDetail
 import com.blek.blexsy.model.ArtistSummary
@@ -63,11 +62,12 @@ fun ArtistDetailScreen(
     onOpenArtist: (String) -> Unit = {},
     favorites: List<Track> = emptyList(),
     onToggleFavorite: ((Track) -> Unit)? = null,
+    followedArtists: List<ArtistSummary> = emptyList(),
+    onToggleFollowArtist: ((ArtistSummary) -> Unit)? = null,
     onTrackOptions: (Track, List<Track>) -> Unit,
     onExpandPlayer: () -> Unit = {},
     bottomNav: (@Composable () -> Unit)? = null
 ) {
-    val followedArtists by SpotifyAuthManager.followedArtists.collectAsState()
     var artist by remember(artistId) { mutableStateOf<ArtistDetail?>(null) }
     var motionVideoUrl by remember(artistId) { mutableStateOf<String?>(null) }
     var isLoading by remember(artistId) { mutableStateOf(true) }
@@ -107,18 +107,6 @@ fun ArtistDetailScreen(
         } finally {
             isLoading = false
         }
-    }
-
-    LaunchedEffect(artist?.id) {
-        val art = artist ?: return@LaunchedEffect
-        SpotifyAuthManager.verifyArtistFollowedLive(
-            ArtistSummary(
-                id = art.id,
-                name = art.name,
-                image = art.image,
-                subscribers = art.subscribers
-            )
-        )
     }
 
     LaunchedEffect(artist?.name) {
@@ -162,7 +150,7 @@ fun ArtistDetailScreen(
                     it.name.trim().equals(art.name.trim(), ignoreCase = true)
             }
             val toggleFollow: () -> Unit = {
-                SpotifyAuthManager.toggleFollowArtist(
+                onToggleFollowArtist?.invoke(
                     ArtistSummary(
                         id = art.id,
                         name = art.name,

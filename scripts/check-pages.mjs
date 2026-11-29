@@ -16,6 +16,20 @@ function load(path, name) {
       if (module === "react") return { useState: (initial) => [typeof initial === "function" ? initial() : initial, () => {}] };
       if (module === "react/jsx-runtime") return require(module);
       if (module.endsWith("format-time")) return { formatTime: String };
+      if (module.endsWith("account-sync")) {
+        const mod = readFileSync(new URL("../src/lib/account-sync.ts", import.meta.url), "utf8");
+        const transpiled = ts.transpileModule(mod, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+        const c = { exports: {} };
+        vm.runInNewContext(transpiled, c);
+        return c.exports;
+      }
+      if (module.endsWith("audio-eq")) {
+        const mod = readFileSync(new URL("../src/lib/audio-eq.ts", import.meta.url), "utf8");
+        const transpiled = ts.transpileModule(mod, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+        const c = { exports: {} };
+        vm.runInNewContext(transpiled, c);
+        return c.exports;
+      }
       if (module.endsWith("bio-html")) return { BioHtml: load("../src/lib/bio-html.tsx", "BioHtml") };
       return new Proxy({}, { get: (_, key) => String(key) });
     },
@@ -89,10 +103,54 @@ const profile = ProfilePage({ library, profileName: "Ari", downloadsCount: 2, on
 assert(nodes(profile).some((node) => node.props?.children === 3));
 assert(nodes(profile).some((node) => node.type === "img" && String(node.props?.src || "").startsWith("https://api.dicebear.com/9.x/notionists/svg?seed=Ari")));
 assert(nodes(profile).some((node) => node.props?.children === "Ultra Pro Max"));
-assert(nodes(profile).some((node) => node.props?.["aria-label"] === "Edit Profil"));
+const editBtn = find(profile, (node) => node.props?.["aria-label"] === "Edit Profil");
+assert.equal(editBtn.props?.className, "profile-card-edit-icon-btn");
+assert(!nodes(profile).some((node) => node.props?.children === "Edit Profil"), "Edit Profil trigger should be icon-only");
 find(profile, (node) => node.props?.["aria-label"] === "Buka Koleksi Kamu").props.onClick();
 assert.equal(action, "library");
 assert(!nodes(profile).some((node) => node.props?.children === "Buka Pengaturan Desktop"), "ProfilePage must not render redundant Settings button");
+
+const profileSignedIn = ProfilePage({
+  library,
+  profileName: "Ari",
+  downloadsCount: 2,
+  accountSession: { userId: "u1", username: "ari_blexsy", name: "Ari Haryanto", createdAt: 1700000000, deviceId: "dev-pc", deviceName: "PC", expiresAt: 1900000000 },
+  accountDevices: [
+    { id: "dev-pc", name: "PC", lastSeen: 1700000000, online: true },
+    { id: "dev-phone", name: "Phone", lastSeen: 1700000000, online: true },
+  ],
+  accountPlayer: {
+    deviceId: "dev-phone",
+    revision: 3,
+    updatedAt: 1000,
+    serverTime: 1005,
+    conflict: false,
+    state: { track: { ...track, durationMs: 60000 }, youtubeId: "dQw4w9WgXcQ", positionMs: 10000, playing: true, queue: [] },
+  },
+  onAccountSync: () => { action = "account-sync"; },
+  onAccountResumeHere: () => { action = "account-resume"; },
+  onAccountTransferDevice: (id) => { action = `transfer:${id}`; },
+});
+find(profileSignedIn, (node) => node.props?.["aria-label"] === "Sinkronkan Akun").props.onClick();
+assert.equal(action, "account-sync");
+assert(!nodes(profileSignedIn).some((node) => node.props?.className === "profile-handoff-row"), "ProfilePage must not render saved playback handoff row");
+assert(!nodes(profileSignedIn).some((node) => node.props?.["aria-label"] === "Lanjutkan di perangkat ini"));
+find(profileSignedIn, (node) => node.props?.["aria-label"] === "Kirim pemutaran ke Phone").props.onClick();
+assert.equal(action, "transfer:dev-phone");
+
+const mergeAccountLibrary = load("../src/lib/account-sync.ts", "mergeAccountLibrary");
+const computeSyncedPositionMs = load("../src/lib/account-sync.ts", "computeSyncedPositionMs");
+const merged = mergeAccountLibrary(
+  { ...library, playlists: [{ id: "pl-local", name: "Local", tracks: [] }, { id: "cloud-1", name: "Old", tracks: [] }] },
+  { playlists: [{ id: "cloud-1", name: "Cloud", tracks: [track] }], history: [{ ...track, id: "h1", title: "Cloud Hist" }] }
+);
+assert.equal(merged.playlists.length, 2);
+assert.equal(merged.playlists[0].name, "Cloud");
+assert.equal(merged.recent[0].id, "h1");
+assert.equal(
+  computeSyncedPositionMs({ revision: 1, updatedAt: 100, serverTime: 105, conflict: false, state: { track: { ...track, durationMs: 30000 }, youtubeId: "dQw4w9WgXcQ", positionMs: 10000, playing: true, queue: [] } }),
+  15000
+);
 
 for (const [file, name, props, text] of [
   ["artist-page", "ArtistPage", { artistDetail: null }, "Memuat halaman artis..."],
@@ -186,12 +244,42 @@ const switches = nodes(dialog).filter((node) => node.props?.className?.startsWit
 switches[0].props.onClick();
 assert.equal(action, false);
 switches[1].props.onClick();
-assert.equal(settingsChange.autoplayEnabled, false);
+assert.equal(settingsChange.eqEnabled, true);
+assert.equal(settingsChange.eqBands.length, 10);
 switches[2].props.onClick();
+assert.equal(settingsChange.autoplayEnabled, false);
+switches[3].props.onClick();
 assert.equal(settingsChange.closeToTray, false);
 assert.equal(settingsChange.audioNormalization, true);
+const eqOpenDialog = SettingsDialog({
+  settings: { ...settings, eqEnabled: true, eqPreset: "Flat", eqBands: Array(10).fill(0) },
+  onSettingsChange: (value) => { settingsChange = value; },
+});
+find(eqOpenDialog, (node) => node.props?.children === "Bass Boost").props.onClick();
+assert.equal(settingsChange.eqPreset, "Bass Boost");
+assert.equal(settingsChange.eqBands[0], 6);
 find(dialog, (node) => node.props?.children === "Bersihkan Cache").props.onClick();
 assert.equal(action, "cache");
+let openedUrl = null;
+const updateDialog = SettingsDialog({
+  settings,
+  updateInfo: {
+    currentVersion: "1.0.6",
+    latestVersion: "1.0.7",
+    hasUpdate: true,
+    releaseName: "1.0.7",
+    releaseUrl: "https://github.com/ariblekk/blexsy-music/releases/tag/1.0.7",
+    downloadUrl: "https://github.com/ariblekk/blexsy-music/releases/download/1.0.7/Blexsy_1.0.7_x64-setup.exe",
+    notes: "Catatan rilis",
+    publishedAt: "2026-11-29T00:00:00Z",
+  },
+  onCheckUpdate: () => { action = "check-update"; },
+  onOpenExternalUrl: (u) => { openedUrl = u; },
+});
+find(updateDialog, (node) => node.props?.children === "Cek Update").props.onClick();
+assert.equal(action, "check-update");
+find(updateDialog, (node) => Array.isArray(node.props?.children) && node.props.children.join("") === "Unduh v1.0.7").props.onClick();
+assert.equal(openedUrl, "https://github.com/ariblekk/blexsy-music/releases/download/1.0.7/Blexsy_1.0.7_x64-setup.exe");
 
 const DownloadsPage = load("../src/pages/downloads-page.tsx", "DownloadsPage");
 const downloaded = [{ track, filePath: "C:\\Music\\Blexsy\\Artist - Song.m4a", fileName: "Artist - Song.m4a", sizeBytes: 3_145_728, downloadedAt: 1 }];
@@ -216,4 +304,76 @@ find(dlPage, (node) => node.props?.["aria-label"] === "Buka lokasi Song").props.
 assert.equal(action, "C:\\Music\\Blexsy\\Artist - Song.m4a");
 find(dlPage, (node) => node.props?.["aria-label"] === "Hapus unduhan Song").props.onClick({ stopPropagation() {} });
 assert.equal(action, "delete:song");
-console.log("9 pages, Downloads and Settings dialog checks passed");
+
+const decideRemotePlaybackAction = load("../src/lib/account-sync.ts", "decideRemotePlaybackAction");
+const baseSnap = {
+  deviceId: "dev-pc",
+  revision: 3,
+  updatedAt: 1700000100,
+  serverTime: 1700000101,
+  conflict: false,
+  state: { track, youtubeId: "dQw4w9WgXcQ", positionMs: 12000, playing: true, queue: [] },
+};
+assert.equal(
+  decideRemotePlaybackAction({
+    myDeviceId: "dev-pc",
+    isLocallyPlaying: true,
+    prevSnapshot: baseSnap,
+    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 4 },
+    lastPushedRevision: 3,
+  }),
+  "pause_yield"
+);
+assert.equal(
+  decideRemotePlaybackAction({
+    myDeviceId: "dev-phone",
+    isLocallyPlaying: false,
+    prevSnapshot: baseSnap,
+    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 4 },
+    lastPushedRevision: 2,
+  }),
+  "takeover_play"
+);
+assert.equal(
+  decideRemotePlaybackAction({
+    myDeviceId: "dev-pc",
+    isLocallyPlaying: true,
+    prevSnapshot: baseSnap,
+    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 3 },
+    lastPushedRevision: 3,
+  }),
+  "none"
+);
+
+const reorderQueueWithIndex = load("../src/lib/queue-reorder.ts", "reorderQueueWithIndex");
+assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 1, 1, 3)), JSON.stringify({ items: ["a", "c", "d", "b"], activeIndex: 3 }));
+assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 2, 0, 3)), JSON.stringify({ items: ["b", "c", "d", "a"], activeIndex: 1 }));
+assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 1, 3, 0)), JSON.stringify({ items: ["d", "a", "b", "c"], activeIndex: 2 }));
+assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b"], 0, -1, 1)), JSON.stringify({ items: ["a", "b"], activeIndex: 0 }));
+
+const normalizeEqBands = load("../src/lib/audio-eq.ts", "normalizeEqBands");
+assert.equal(JSON.stringify(normalizeEqBands([20, -25, 3.24]).slice(0, 4)), JSON.stringify([12, -12, 3, 0]));
+assert.equal(normalizeEqBands().length, 10);
+
+const MiniPlayer = load("../src/components/mini-player.tsx", "MiniPlayer");
+let exitedMini = false;
+const miniTree = MiniPlayer({
+  currentTrack: track,
+  isPlaying: true,
+  positionMs: 2500,
+  durationMs: 60000,
+  isMuted: false,
+  volume: 0.8,
+  lyricsData: { isSynced: true, lines: [{ timeMs: 0, text: "First line" }, { timeMs: 2000, text: "Active line" }] },
+  onTogglePlayPause() {},
+  onPrevious() {},
+  onNext() {},
+  onSeek() {},
+  onToggleMute() {},
+  onExitMiniPlayer: () => { exitedMini = true; },
+});
+assert(nodes(miniTree).some((n) => n.props?.children === "Active line"), "MiniPlayer must show active lyric line");
+find(miniTree, (n) => n.props?.["aria-label"] === "Kembali ke jendela penuh").props.onClick();
+assert.equal(exitedMini, true);
+
+console.log("9 pages, Downloads, MiniPlayer, EQ, Queue Reorder and Settings dialog checks passed");

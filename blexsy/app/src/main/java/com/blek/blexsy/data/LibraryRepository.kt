@@ -1,19 +1,16 @@
 package com.blek.blexsy.data
 
+import com.blek.blexsy.model.AlbumSummary
+import com.blek.blexsy.model.ArtistSummary
 import com.blek.blexsy.model.Playlist
 import com.blek.blexsy.model.Track
-import com.blek.blexsy.model.isSpotifyCatalogId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
 /**
- * Local-only view of the user's library.
- *
- * Every action writes the in-memory [StateFlow] and the [LibraryStorage] in the same frame,
- * so the UI reacts instantly. There is no server to sync with: the device is the source of
- * truth.
+ * Local-first view of the user's library, with optional Blexsy Cloud Account write-through.
  */
 class LibraryRepository(
     private val storage: LibraryStorage = InMemoryLibraryStorage()
@@ -30,9 +27,14 @@ class LibraryRepository(
     private val _playCounts = MutableStateFlow(storage.readPlayCounts())
     val playCounts: StateFlow<Map<String, Int>> = _playCounts.asStateFlow()
 
+    private val _followedArtists = MutableStateFlow(storage.readFollowedArtists())
+    val followedArtists: StateFlow<List<ArtistSummary>> = _followedArtists.asStateFlow()
+
+    private val _savedAlbums = MutableStateFlow(storage.readSavedAlbums())
+    val savedAlbums: StateFlow<List<AlbumSummary>> = _savedAlbums.asStateFlow()
+
     fun isFavorite(trackId: String): Boolean = _favorites.value.any { it.id == trackId }
 
-    /** Flip the heart instantly and sync to linked Spotify account in the background. */
     fun toggleFavorite(track: Track) {
         val liked = _favorites.value.none { it.id == track.id }
         val next = if (liked) {
@@ -41,7 +43,44 @@ class LibraryRepository(
             _favorites.value.filterNot { it.id == track.id }
         }
         writeFavorites(next)
-        SpotifyAuthManager.pushTrackLikeStateAsync(track.id, liked)
+        if (liked) {
+            BlexsyAccountManager.pushSaveFavoriteAsync(track)
+        } else {
+            BlexsyAccountManager.pushRemoveFavoriteAsync(track.id)
+        }
+    }
+
+    fun toggleFollowArtist(artist: ArtistSummary) {
+        val exists = _followedArtists.value.any {
+            it.id.equals(artist.id, ignoreCase = true) ||
+                it.name.trim().equals(artist.name.trim(), ignoreCase = true)
+        }
+        val next = if (exists) {
+            _followedArtists.value.filterNot {
+                it.id.equals(artist.id, ignoreCase = true) ||
+                    it.name.trim().equals(artist.name.trim(), ignoreCase = true)
+            }
+        } else {
+            listOf(artist) + _followedArtists.value
+        }
+        _followedArtists.value = next
+        storage.writeFollowedArtists(next)
+    }
+
+    fun toggleSaveAlbum(album: AlbumSummary) {
+        val exists = _savedAlbums.value.any { it.id == album.id }
+        val next = if (exists) {
+            _savedAlbums.value.filterNot { it.id == album.id }
+        } else {
+            listOf(album) + _savedAlbums.value
+        }
+        _savedAlbums.value = next
+        storage.writeSavedAlbums(next)
+        if (exists) {
+            BlexsyAccountManager.pushRemoveAlbumAsync(album.id)
+        } else {
+            BlexsyAccountManager.pushSaveAlbumAsync(album)
+        }
     }
 
     /** Record a spin: bump the play count and move the track to the top of the history. */
@@ -63,7 +102,7 @@ class LibraryRepository(
         val updated = (listOf(trackWithCount) + _recentTracks.value.filterNot { it.id == trackWithCount.id })
             .take(MAX_RECENT_TRACKS)
         writeRecent(updated)
-        SpotifyAuthManager.pushRecentTracksAsync(updated)
+        BlexsyAccountManager.pushHistoryAsync(stampedTrack)
     }
 
     fun createPlaylist(name: String, tracks: List<Track> = emptyList()): Playlist {
@@ -75,14 +114,16 @@ class LibraryRepository(
             updatedAt = System.currentTimeMillis()
         )
         writePlaylists(_playlists.value + playlist)
-        SpotifyAuthManager.pushCreatePlaylistAsync(name, tracks) { spotifyPrefixedId ->
-            val current = _playlists.value
-            if (current.any { it.id == localId }) {
-                writePlaylists(
-                    current.map { pl ->
-                        if (pl.id == localId) pl.copy(id = spotifyPrefixedId) else pl
-                    }
-                )
+        if (BlexsyAccountManager.session.value != null) {
+            BlexsyAccountManager.pushCreatePlaylistAsync(name, tracks) { serverId ->
+                val current = _playlists.value
+                if (current.any { it.id == localId }) {
+                    writePlaylists(
+                        current.map { pl ->
+                            if (pl.id == localId) pl.copy(id = serverId) else pl
+                        }
+                    )
+                }
             }
         }
         return playlist
@@ -97,7 +138,7 @@ class LibraryRepository(
             updatedAt = System.currentTimeMillis()
         )
         writePlaylists(current.map { if (it.id == target.id) updated else it })
-        SpotifyAuthManager.pushAddTrackToPlaylistAsync(target.id, track.id)
+        BlexsyAccountManager.pushAddTrackToPlaylistAsync(target.id, track)
     }
 
     fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
@@ -109,12 +150,64 @@ class LibraryRepository(
             updatedAt = System.currentTimeMillis()
         )
         writePlaylists(current.map { if (it.id == target.id) updated else it })
-        SpotifyAuthManager.pushRemoveTrackFromPlaylistAsync(target.id, trackId)
+        BlexsyAccountManager.pushRemoveTrackFromPlaylistAsync(target.id, trackId)
+    }
+
+    fun updatePlaylist(
+        playlistId: String,
+        name: String? = null,
+        description: String? = null,
+        image: String? = null,
+        clearImage: Boolean = false
+    ) {
+        val current = _playlists.value
+        val target = current.firstOrNull { it.id == playlistId } ?: return
+        val nextName = name?.trim()?.takeIf { it.isNotEmpty() } ?: target.name
+        val nextDesc = if (description != null) description.trim().takeIf { it.isNotEmpty() } else target.description
+        val nextImage = when {
+            clearImage -> null
+            image != null -> image.trim().takeIf { it.isNotEmpty() }
+            else -> target.image
+        }
+        val updated = target.copy(
+            name = nextName,
+            description = nextDesc,
+            image = nextImage,
+            updatedAt = System.currentTimeMillis()
+        )
+        writePlaylists(current.map { if (it.id == playlistId) updated else it })
+        BlexsyAccountManager.pushUpdatePlaylistAsync(
+            playlistId = playlistId,
+            name = name,
+            description = description,
+            image = image,
+            clearImage = clearImage
+        )
+    }
+
+    fun reorderPlaylistTracks(playlistId: String, fromIndex: Int, toIndex: Int) {
+        val current = _playlists.value
+        val target = current.firstOrNull { it.id == playlistId } ?: return
+        if (fromIndex !in target.tracks.indices || toIndex !in target.tracks.indices || fromIndex == toIndex) {
+            return
+        }
+        val mutable = target.tracks.toMutableList()
+        val moved = mutable.removeAt(fromIndex)
+        mutable.add(toIndex, moved)
+        val updated = target.copy(tracks = mutable, updatedAt = System.currentTimeMillis())
+        writePlaylists(current.map { if (it.id == playlistId) updated else it })
+        val insertBefore = if (toIndex > fromIndex) toIndex + 1 else toIndex
+        BlexsyAccountManager.pushReorderPlaylistTracksAsync(
+            playlistId = playlistId,
+            rangeStart = fromIndex,
+            rangeLength = 1,
+            insertBefore = insertBefore
+        )
     }
 
     fun deletePlaylist(playlist: Playlist) {
         writePlaylists(_playlists.value.filterNot { it.id == playlist.id })
-        SpotifyAuthManager.pushUnfollowPlaylistAsync(playlist.id)
+        BlexsyAccountManager.pushDeletePlaylistAsync(playlist.id)
     }
 
     fun replacePlaylists(updated: List<Playlist>) {
@@ -122,41 +215,49 @@ class LibraryRepository(
     }
 
     /**
-     * Merges Liked Songs, Playlists, and Recently Played tracks fetched from a linked Spotify account
-     * into the local library without losing local-only items.
+     * Merges playlists, listening history, liked tracks, saved albums, and stats fetched from the
+     * Blexsy cloud account (`spotifree-rs`) ahead of local-only entries without losing local data.
      */
-    fun mergeSpotifySync(
-        spotifyLikes: List<Track>,
-        spotifyPlaylists: List<Playlist>,
-        spotifyRecents: List<Track>
+    fun mergeBlexsyAccountSync(
+        cloudPlaylists: List<Playlist>,
+        cloudHistory: List<Track>,
+        cloudFavorites: List<Track> = emptyList(),
+        cloudAlbums: List<AlbumSummary> = emptyList(),
+        cloudStats: BlexsyAccountStats? = null
     ) {
-        if (spotifyLikes.isNotEmpty()) {
-            // Keep purely local/non-Spotify favorites, and mirror the latest Spotify Liked Songs order & removals
-            val localOnlyLikes = _favorites.value.filterNot { it.id.isSpotifyCatalogId() }
-            val mergedLikes = (spotifyLikes + localOnlyLikes).distinctBy { it.id }
-            writeFavorites(mergedLikes)
+        val incomingIds = cloudPlaylists.map { it.id }.toSet()
+        val keptLocal = _playlists.value.filter { pl ->
+            pl.id !in incomingIds && (pl.id.startsWith("pl-") || pl.id.startsWith("sp-"))
         }
-        if (spotifyPlaylists.isNotEmpty()) {
-            val visibleSpotifyPlaylists = spotifyPlaylists.filterNot {
-                it.name.trim().equals(".blexsy-history", ignoreCase = true)
-            }
-            val incomingIds = visibleSpotifyPlaylists.map { it.id }.toSet()
-            // Keep only purely local ('pl-') playlists; any removed 'sp-' playlist on Spotify is dropped
-            val keptLocal = _playlists.value.filterNot {
-                it.id in incomingIds ||
-                    it.id.startsWith("sp-") ||
-                    it.name.trim().equals(".blexsy-history", ignoreCase = true)
-            }
-            writePlaylists(visibleSpotifyPlaylists + keptLocal)
+        writePlaylists(cloudPlaylists + keptLocal)
+        if (cloudHistory.isNotEmpty()) {
+            mergeCloudRecentTracks(cloudHistory)
         }
-        if (spotifyRecents.isNotEmpty()) {
-            mergeCloudRecentTracks(spotifyRecents)
+        if (cloudFavorites.isNotEmpty()) {
+            val mergedFavs = (cloudFavorites + _favorites.value).distinctBy { it.id }
+            writeFavorites(mergedFavs)
+        }
+        if (cloudAlbums.isNotEmpty()) {
+            val mergedAlbums = (cloudAlbums + _savedAlbums.value).distinctBy { it.id }
+            _savedAlbums.value = mergedAlbums
+            storage.writeSavedAlbums(mergedAlbums)
+        }
+        if (cloudStats != null && cloudStats.topTracks.isNotEmpty()) {
+            val mergedCounts = _playCounts.value.toMutableMap()
+            for (top in cloudStats.topTracks) {
+                val cur = mergedCounts[top.track.id] ?: 0
+                if (top.playCount > cur) {
+                    mergedCounts[top.track.id] = top.playCount
+                }
+            }
+            _playCounts.value = mergedCounts
+            storage.writePlayCounts(mergedCounts)
         }
     }
 
     /**
-     * Merges cross-device cloud recent tracks (`.blexsy-history`) with local recent tracks,
-     * placing the latest cloud history at the top so Phone A and Phone B stay in sync.
+     * Merges cross-device cloud recent tracks with local recent tracks,
+     * placing the latest cloud history at the top so devices stay in sync.
      */
     fun mergeCloudRecentTracks(cloudRecents: List<Track>): List<Track> {
         if (cloudRecents.isEmpty()) return _recentTracks.value
@@ -178,6 +279,8 @@ class LibraryRepository(
         _playlists.value = storage.readPlaylists()
         _recentTracks.value = storage.readRecent()
         _playCounts.value = storage.readPlayCounts()
+        _followedArtists.value = storage.readFollowedArtists()
+        _savedAlbums.value = storage.readSavedAlbums()
     }
 
     /** Drops the local mirror, e.g. on a manual reset. */
@@ -187,6 +290,10 @@ class LibraryRepository(
         writeRecent(emptyList())
         _playCounts.value = emptyMap()
         storage.writePlayCounts(emptyMap())
+        _followedArtists.value = emptyList()
+        storage.writeFollowedArtists(emptyList())
+        _savedAlbums.value = emptyList()
+        storage.writeSavedAlbums(emptyList())
     }
 
     fun shutdown() {

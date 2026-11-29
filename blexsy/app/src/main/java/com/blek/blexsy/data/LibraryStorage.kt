@@ -1,6 +1,8 @@
 package com.blek.blexsy.data
 
 import android.content.Context
+import com.blek.blexsy.model.AlbumSummary
+import com.blek.blexsy.model.ArtistSummary
 import com.blek.blexsy.model.Playlist
 import com.blek.blexsy.model.Track
 import kotlinx.serialization.KSerializer
@@ -22,6 +24,10 @@ interface LibraryStorage {
     fun writeRecent(tracks: List<Track>)
     fun readPlayCounts(): Map<String, Int> = emptyMap()
     fun writePlayCounts(counts: Map<String, Int>) {}
+    fun readFollowedArtists(): List<ArtistSummary> = emptyList()
+    fun writeFollowedArtists(artists: List<ArtistSummary>) {}
+    fun readSavedAlbums(): List<AlbumSummary> = emptyList()
+    fun writeSavedAlbums(albums: List<AlbumSummary>) {}
     fun clear()
 }
 
@@ -38,6 +44,8 @@ class PrefsLibraryStorage(context: Context) : LibraryStorage {
     private val tracksSerializer = ListSerializer(Track.serializer())
     private val playlistsSerializer = ListSerializer(Playlist.serializer())
     private val playCountsSerializer = MapSerializer(String.serializer(), Int.serializer())
+    private val artistsSerializer = ListSerializer(ArtistSummary.serializer())
+    private val albumsSerializer = ListSerializer(AlbumSummary.serializer())
 
     override fun readFavorites(): List<Track> = read(KEY_FAVORITES, tracksSerializer)
 
@@ -61,6 +69,16 @@ class PrefsLibraryStorage(context: Context) : LibraryStorage {
         prefs.edit().putString(KEY_PLAY_COUNTS, json.encodeToString(playCountsSerializer, counts)).apply()
     }
 
+    override fun readFollowedArtists(): List<ArtistSummary> = read(KEY_FOLLOWED_ARTISTS, artistsSerializer)
+
+    override fun writeFollowedArtists(artists: List<ArtistSummary>) =
+        write(KEY_FOLLOWED_ARTISTS, artistsSerializer, artists)
+
+    override fun readSavedAlbums(): List<AlbumSummary> = read(KEY_SAVED_ALBUMS, albumsSerializer)
+
+    override fun writeSavedAlbums(albums: List<AlbumSummary>) =
+        write(KEY_SAVED_ALBUMS, albumsSerializer, albums)
+
     override fun clear() {
         prefs.edit().clear().apply()
     }
@@ -79,6 +97,8 @@ class PrefsLibraryStorage(context: Context) : LibraryStorage {
         const val KEY_PLAYLISTS = "playlists"
         const val KEY_RECENT = "recent_spins"
         const val KEY_PLAY_COUNTS = "play_counts"
+        const val KEY_FOLLOWED_ARTISTS = "followed_artists"
+        const val KEY_SAVED_ALBUMS = "saved_albums"
     }
 }
 
@@ -88,6 +108,8 @@ class InMemoryLibraryStorage : LibraryStorage {
     private var playlists: List<Playlist> = emptyList()
     private var recent: List<Track> = emptyList()
     private var playCounts: Map<String, Int> = emptyMap()
+    private var followedArtists: List<ArtistSummary> = emptyList()
+    private var savedAlbums: List<AlbumSummary> = emptyList()
 
     override fun readFavorites(): List<Track> = favorites
     override fun writeFavorites(tracks: List<Track>) { favorites = tracks }
@@ -97,10 +119,16 @@ class InMemoryLibraryStorage : LibraryStorage {
     override fun writeRecent(tracks: List<Track>) { this.recent = tracks }
     override fun readPlayCounts(): Map<String, Int> = playCounts
     override fun writePlayCounts(counts: Map<String, Int>) { this.playCounts = counts }
+    override fun readFollowedArtists(): List<ArtistSummary> = followedArtists
+    override fun writeFollowedArtists(artists: List<ArtistSummary>) { this.followedArtists = artists }
+    override fun readSavedAlbums(): List<AlbumSummary> = savedAlbums
+    override fun writeSavedAlbums(albums: List<AlbumSummary>) { this.savedAlbums = albums }
     override fun clear() {
         favorites = emptyList()
         playlists = emptyList()
         recent = emptyList()
         playCounts = emptyMap()
+        followedArtists = emptyList()
+        savedAlbums = emptyList()
     }
 }

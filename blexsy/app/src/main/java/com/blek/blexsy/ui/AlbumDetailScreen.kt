@@ -28,7 +28,6 @@ import coil3.compose.AsyncImage
 import com.blek.blexsy.R
 import androidx.compose.ui.res.stringResource
 import com.blek.blexsy.data.BlexsyApiClient
-import com.blek.blexsy.data.SpotifyAuthManager
 import com.blek.blexsy.model.AlbumDetail
 import com.blek.blexsy.model.AlbumSummary
 import com.blek.blexsy.model.Track
@@ -43,11 +42,12 @@ fun AlbumDetailScreen(
     onOpenArtist: (String) -> Unit,
     favorites: List<Track> = emptyList(),
     onToggleFavorite: ((Track) -> Unit)? = null,
+    savedAlbums: List<AlbumSummary> = emptyList(),
+    onToggleSaveAlbum: ((AlbumSummary) -> Unit)? = null,
     onTrackOptions: (Track, List<Track>) -> Unit,
     onExpandPlayer: () -> Unit = {},
     bottomNav: (@Composable () -> Unit)? = null
 ) {
-    val savedAlbums by SpotifyAuthManager.savedAlbums.collectAsState()
     var album by remember { mutableStateOf<AlbumDetail?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -110,7 +110,7 @@ fun AlbumDetailScreen(
             val isAlbumPlaying = isPlaying && a.tracks.any { it.id == activeTrack?.id }
             val isAlbumSaved = savedAlbums.any { it.id == a.id }
             val toggleSaveAlbum: () -> Unit = {
-                SpotifyAuthManager.toggleSaveAlbum(
+                onToggleSaveAlbum?.invoke(
                     AlbumSummary(
                         id = a.id,
                         name = a.name,

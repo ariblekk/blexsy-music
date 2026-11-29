@@ -19,7 +19,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,9 +27,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
+import com.blek.blexsy.data.BlexsyAccountManager
+import com.blek.blexsy.data.BlexsyAccountPlayerSnapshot
+import com.blek.blexsy.data.BlexsyAccountRules
 import com.blek.blexsy.data.LibraryRepository
-import com.blek.blexsy.data.SpotifyAuthManager
-import com.blek.blexsy.data.SpotifySyncState
 import com.blek.blexsy.model.Playlist
 import com.blek.blexsy.model.Track
 import com.blek.blexsy.player.BlexsyAudioPlayer
@@ -53,7 +53,8 @@ fun ProfileScreen(
     onBack: () -> Unit = {},
     onLogout: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
-    onOpenLogin: (() -> Unit)? = null,
+    onOpenBlexsyAccount: (() -> Unit)? = null,
+    onResumeRemotePlayback: ((BlexsyAccountPlayerSnapshot) -> Unit)? = null,
     onOpenPlaylist: ((Playlist) -> Unit)? = null,
     onTrackOptions: ((Track, List<Track>) -> Unit)? = null,
     onOpenArtist: ((String) -> Unit)? = null,
@@ -63,12 +64,14 @@ fun ProfileScreen(
     onExpandPlayer: () -> Unit = {},
     bottomNav: (@Composable () -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val activeTrack by player.currentTrack.collectAsState()
-    val spotifySession by SpotifyAuthManager.session.collectAsState()
-    val spotifySyncState by SpotifyAuthManager.syncState.collectAsState()
-    val isGuest = spotifySession == null
+    val blexsySession by BlexsyAccountManager.session.collectAsState()
+    val blexsyDevices by BlexsyAccountManager.devices.collectAsState()
+    val blexsyStats by BlexsyAccountManager.stats.collectAsState()
+    val blexsyRemotePlayer by BlexsyAccountManager.remotePlayer.collectAsState()
+    val isBlexsySyncing by BlexsyAccountManager.isSyncing.collectAsState()
+    val isGuest = blexsySession == null
     var isPullRefreshing by remember { mutableStateOf(false) }
 
     val todayLabel = stringResource(R.string.history_date_today)
@@ -130,9 +133,9 @@ fun ProfileScreen(
                     onBack = onBack,
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (isGuest && onOpenLogin != null) {
+                            if (isGuest && onOpenBlexsyAccount != null) {
                                 FilledTonalIconButton(
-                                    onClick = onOpenLogin,
+                                    onClick = onOpenBlexsyAccount,
                                     shape = CircleShape,
                                     modifier = Modifier.size(40.dp)
                                 ) {
@@ -181,8 +184,8 @@ fun ProfileScreen(
                     isPullRefreshing = true
                     try {
                         library?.refresh()
-                        if (spotifySession != null && library != null) {
-                            SpotifyAuthManager.syncLibrary(library, context)
+                        if (blexsySession != null && library != null) {
+                            BlexsyAccountManager.syncLibrary(library)
                         }
                     } finally {
                         isPullRefreshing = false
@@ -252,7 +255,7 @@ fun ProfileScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 AsyncImage(
-                                    model = spotifySession?.avatarUrl?.takeIf { it.isNotBlank() } ?: dicebearAvatarUrl(userName),
+                                    model = BlexsyAccountRules.resolveAvatarUrl(blexsySession, userName),
                                     contentDescription = stringResource(R.string.a11y_profile_avatar),
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -282,7 +285,7 @@ fun ProfileScreen(
                     }
 
                     // Instagram-style stats counter row (denormalized total_spins, favorites, playlists)
-                    val displaySpins = if (isGuest) recentTracks.size else maxOf(totalSpins, recentTracks.size)
+                    val displaySpins = if (isGuest) recentTracks.size else maxOf(totalSpins, recentTracks.size, blexsyStats?.totalPlays ?: 0)
                     Spacer(modifier = Modifier.height(18.dp))
                     Row(
                         modifier = Modifier
@@ -336,6 +339,112 @@ fun ProfileScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+
+                    if (onOpenBlexsyAccount != null) {
+                        val activeCloud = blexsySession
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 6.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(BlexsyColors.SurfaceContainer)
+                                .border(1.dp, BlexsyColors.Border, RoundedCornerShape(14.dp))
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (activeCloud == null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Akun Blexsy Cloud",
+                                            style = BlexsyTypography.Body.copy(fontWeight = FontWeight.Bold),
+                                            color = BlexsyColors.TextPrimary
+                                        )
+                                        Text(
+                                            text = "Sinkronkan playlist, riwayat, & lanjutkan putar antar perangkat.",
+                                            style = BlexsyTypography.Caption,
+                                            color = BlexsyColors.TextSecondary
+                                        )
+                                    }
+                                    BlexsyButton(
+                                        text = "Masuk",
+                                        onClick = onOpenBlexsyAccount,
+                                        size = ButtonSize.Sm,
+                                        leadingIcon = IcSignIn
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${activeCloud.displayName} (@${activeCloud.username})",
+                                            style = BlexsyTypography.Body.copy(fontWeight = FontWeight.Bold),
+                                            color = BlexsyColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val onlineCount = blexsyDevices.count { it.online }
+                                        Text(
+                                            text = "${activeCloud.deviceName} • $onlineCount perangkat online",
+                                            style = BlexsyTypography.Caption,
+                                            color = BlexsyColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    BlexsyButton(
+                                        text = if (isBlexsySyncing) "Sync..." else "Kelola",
+                                        onClick = onOpenBlexsyAccount,
+                                        variant = ButtonVariant.Secondary,
+                                        size = ButtonSize.Sm
+                                    )
+                                }
+
+                                val remoteSnap = blexsyRemotePlayer
+                                val remoteState = remoteSnap?.state
+                                if (remoteSnap != null && remoteState != null && remoteSnap.deviceId != activeCloud.deviceId && onResumeRemotePlayback != null) {
+                                    val srcDev = blexsyDevices.firstOrNull { it.id == remoteSnap.deviceId }?.name ?: "perangkat lain"
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(BlexsyColors.SurfaceContainerHigh)
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Diputar di $srcDev",
+                                                style = BlexsyTypography.Caption.copy(fontWeight = FontWeight.Bold),
+                                                color = BlexsyColors.Primary
+                                            )
+                                            Text(
+                                                text = remoteState.track.displayTitle,
+                                                style = BlexsyTypography.Caption,
+                                                color = BlexsyColors.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        BlexsyButton(
+                                            text = "Lanjutkan",
+                                            onClick = { onResumeRemotePlayback(remoteSnap) },
+                                            size = ButtonSize.Sm
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
             // Listening History (Riwayat Diputar)
@@ -407,13 +516,13 @@ fun ProfileScreen(
             title = stringResource(R.string.nav_profile),
             onDismiss = { showMoreSheet = false },
             items = listOfNotNull(
-                if (onOpenLogin != null) {
+                if (onOpenBlexsyAccount != null) {
                     ActionSheetItem(
-                        label = if (spotifySession != null) "Spotify Account (${spotifySession!!.displayName})" else "Connect Spotify (Cookie / Web)",
+                        label = if (blexsySession != null) "Akun Blexsy (@${blexsySession!!.username})" else "Masuk / Daftar Akun Blexsy",
                         icon = IcUser,
                         onClick = {
                             showMoreSheet = false
-                            onOpenLogin()
+                            onOpenBlexsyAccount()
                         }
                     )
                 } else null,

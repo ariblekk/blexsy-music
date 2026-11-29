@@ -1751,3 +1751,49 @@ val IcCheckCircleFilled: ImageVector by lazy {
         )
     }.build()
 }
+
+val IcMonitorSpeaker: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "IcMonitorSpeaker",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        addPath(
+            pathData = addPathNodes("M5.5 20H8"),
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        )
+        addPath(
+            pathData = addPathNodes("M17 9h.01"),
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        )
+        addPath(
+            pathData = addPathNodes("M14 4h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"),
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        )
+        addPath(
+            pathData = addPathNodes("M8 6H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h4"),
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        )
+        addPath(
+            pathData = addPathNodes("M17 15a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"),
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        )
+    }.build()
+}

@@ -1,8 +1,14 @@
+pub mod account;
 pub mod innertube;
 pub mod lyrics;
 pub mod models;
 pub mod spotify;
 
+use account::{
+    clear_stored_session, default_device_name, load_stored_session, save_stored_session,
+    AccountClient, StoredAccountSession,
+};
+use base64::Engine as _;
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use futures_util::StreamExt;
 use innertube::InnerTubeClient;
@@ -23,8 +29,142 @@ use tauri::{
 };
 
 const DEFAULT_DISCORD_APP_ID: &str = "1576252210634039306";
+const GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/ariblekk/blexsy-music/releases/latest";
+const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/ariblekk/blexsy-music/releases";
+const GITHUB_REPO_URL_PREFIX: &str = "https://github.com/ariblekk/blexsy-music/";
+
+fn parse_semver_tag(raw: &str) -> Option<(Vec<u64>, String)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_build = trimmed.split('+').next().unwrap_or("");
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, p.trim().to_ascii_lowercase()),
+        None => (without_build, String::new()),
+    };
+    let parts: Result<Vec<u64>, _> = core.split('.').map(|s| s.parse::<u64>()).collect();
+    let nums = parts.ok()?;
+    if nums.is_empty() {
+        return None;
+    }
+    Some((nums, pre))
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    let (Some((cur_nums, cur_pre)), Some((lat_nums, lat_pre))) =
+        (parse_semver_tag(current), parse_semver_tag(latest))
+    else {
+        return false;
+    };
+    let len = cur_nums.len().max(lat_nums.len());
+    for i in 0..len {
+        let c = *cur_nums.get(i).unwrap_or(&0);
+        let l = *lat_nums.get(i).unwrap_or(&0);
+        if l != c {
+            return l > c;
+        }
+    }
+    match (cur_pre.is_empty(), lat_pre.is_empty()) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => false,
+        (false, false) => lat_pre > cur_pre,
+    }
+}
+
+fn validate_github_release_url(raw: &str) -> Option<String> {
+    let clean = raw.trim();
+    if !(clean == GITHUB_RELEASES_PAGE_URL || clean.starts_with(GITHUB_REPO_URL_PREFIX)) {
+        return None;
+    }
+    if clean
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '|' | '&' | ';'))
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn parse_github_release_json(
+    current_version: &str,
+    payload: &serde_json::Value,
+) -> Result<AppUpdateInfo, String> {
+    let raw_tag = payload
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Tag rilis GitHub tidak ditemukan.".to_string())?;
+    let latest_version = raw_tag.trim_start_matches(['v', 'V']).to_string();
+    let release_name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_tag)
+        .to_string();
+    let release_url = payload
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .and_then(validate_github_release_url)
+        .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string());
+
+    let preferred_exts: &[&str] = if cfg!(target_os = "windows") {
+        &[".exe", ".msi"]
+    } else if cfg!(target_os = "macos") {
+        &[".dmg", ".app.tar.gz"]
+    } else {
+        &[".appimage", ".deb"]
+    };
+    let download_url = payload
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|asset| {
+                let name = asset.get("name")?.as_str()?.to_ascii_lowercase();
+                if preferred_exts.iter().any(|ext| name.ends_with(ext)) {
+                    asset
+                        .get("browser_download_url")
+                        .and_then(|u| u.as_str())
+                        .and_then(validate_github_release_url)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| release_url.clone());
+
+    let raw_notes = payload
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let notes: String = raw_notes.chars().take(1500).collect();
+    let published_at = payload
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    Ok(AppUpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version: latest_version.clone(),
+        has_update: is_newer_version(current_version, &latest_version),
+        release_name,
+        release_url,
+        download_url,
+        notes,
+        published_at,
+    })
+}
 
 pub struct AppState {
+    pub account: AccountClient,
+    pub account_session: Mutex<Option<StoredAccountSession>>,
+    pub account_sse_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     pub innertube: InnerTubeClient,
     pub spotify: SpotifyClient,
     pub lyrics: LyricsClient,
@@ -32,6 +172,7 @@ pub struct AppState {
     pub settings: Mutex<DesktopSettings>,
     pub discord_client: Arc<Mutex<Option<(String, DiscordIpcClient)>>>,
     pub is_exiting: AtomicBool,
+    pub pre_mini_bounds: Mutex<Option<(u32, u32)>>,
 }
 
 fn resolve_data_dir() -> PathBuf {
@@ -641,6 +782,85 @@ fn get_data_dir_path(state: tauri::State<'_, AppState>) -> String {
     state.data_dir.to_string_lossy().to_string()
 }
 
+// ponytail: checks GitHub Releases latest tag and opens installer/release URL in browser; swap to tauri-plugin-updater when signed auto-update manifests are published.
+#[tauri::command]
+async fn check_app_update() -> Result<AppUpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Gagal membuat HTTP client: {e}"))?;
+
+    let resp = client
+        .get(GITHUB_RELEASES_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("Blexsy-Desktop/{current}"),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("Gagal menghubungi GitHub Releases: {e}"))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(AppUpdateInfo {
+            current_version: current.to_string(),
+            latest_version: current.to_string(),
+            has_update: false,
+            release_name: current.to_string(),
+            release_url: GITHUB_RELEASES_PAGE_URL.to_string(),
+            download_url: GITHUB_RELEASES_PAGE_URL.to_string(),
+            notes: String::new(),
+            published_at: String::new(),
+        });
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Gagal mengecek pembaruan (HTTP {}). Coba lagi nanti.",
+            resp.status().as_u16()
+        ));
+    }
+
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Respons GitHub Releases tidak valid: {e}"))?;
+    parse_github_release_json(current, &payload)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_github_release_url(&url)
+        .ok_or_else(|| "URL eksternal tidak diizinkan.".to_string())?;
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka browser: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka browser: {e}"))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka browser: {e}"))?;
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 async fn clear_app_cache(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.innertube.video_id_cache.write().await.clear();
@@ -858,20 +1078,757 @@ fn request_graceful_exit(app: &AppHandle) {
     });
 }
 
+fn sanitize_tray_tooltip(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Blexsy Music".to_string();
+    }
+    let clean: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect();
+    if clean.trim().is_empty() {
+        "Blexsy Music".to_string()
+    } else {
+        clean
+    }
+}
+
+#[tauri::command]
+fn set_tray_tooltip(app: AppHandle, tooltip: String) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(sanitize_tray_tooltip(&tooltip)));
+    }
+}
+
+#[tauri::command]
+fn set_mini_player_mode(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Err("Jendela utama tidak ditemukan".to_string());
+    };
+    if enabled {
+        let _ = win.unmaximize();
+        if let Ok(size) = win.inner_size() {
+            if let Ok(mut guard) = state.pre_mini_bounds.lock() {
+                if guard.is_none() {
+                    *guard = Some((size.width, size.height));
+                }
+            }
+        }
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(360.0, 152.0)));
+        let _ = win.set_size(tauri::LogicalSize::new(400.0, 176.0));
+        let _ = win.set_always_on_top(true);
+    } else {
+        let _ = win.set_always_on_top(false);
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(800.0, 600.0)));
+        let prev = state
+            .pre_mini_bounds
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((w, h)) = prev {
+            let _ = win.set_size(tauri::PhysicalSize::new(w.max(800), h.max(600)));
+        } else {
+            let _ = win.set_size(tauri::LogicalSize::new(1180.0, 760.0));
+        }
+    }
+    Ok(enabled)
+}
+
 #[tauri::command]
 fn confirm_app_exit(app: AppHandle) {
     finish_app_exit(&app);
+}
+
+fn current_session_snapshot(state: &AppState) -> Option<StoredAccountSession> {
+    state.account_session.lock().ok().and_then(|g| g.clone())
+}
+
+fn stop_account_sse(state: &AppState) {
+    if let Ok(mut guard) = state.account_sse_task.lock() {
+        if let Some(handle) = guard.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn start_account_sse(app: AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Some(sess) = current_session_snapshot(&state) else {
+        stop_account_sse(&state);
+        return;
+    };
+    stop_account_sse(&state);
+    let token = sess.token.clone();
+    let client = state.account.clone();
+    let app_clone = app.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        let mut backoff_secs = 2u64;
+        loop {
+            let still_same = app_clone
+                .try_state::<AppState>()
+                .and_then(|st| current_session_snapshot(&st))
+                .map(|s| s.token == token)
+                .unwrap_or(false);
+            if !still_same {
+                break;
+            }
+            let app_emit = app_clone.clone();
+            let res = client
+                .stream_events_once(&token, move |ev| {
+                    let _ = app_emit.emit("account-sse-event", &ev);
+                })
+                .await;
+            match res {
+                Ok(true) => {
+                    if let Some(st) = app_clone.try_state::<AppState>() {
+                        invalidate_session(&st);
+                    }
+                    let _ = app_clone.emit("account-session-revoked", ());
+                    break;
+                }
+                Ok(false) => {
+                    backoff_secs = 2;
+                }
+                Err(_) => {
+                    backoff_secs = (backoff_secs * 2).min(15);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        }
+    });
+    if let Ok(mut guard) = state.account_sse_task.lock() {
+        *guard = Some(handle);
+    };
+}
+
+fn invalidate_session(state: &AppState) {
+    stop_account_sse(state);
+    if let Ok(mut g) = state.account_session.lock() {
+        *g = None;
+    }
+    clear_stored_session(&state.data_dir);
+}
+
+fn handle_account_result<T>(state: &AppState, res: Result<T, String>) -> Result<T, String> {
+    if let Err(ref e) = res {
+        if e == "UNAUTHORIZED" {
+            invalidate_session(state);
+            return Err("Sesi akun telah kedaluwarsa. Silakan masuk kembali.".into());
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn account_default_device_name() -> String {
+    default_device_name()
+}
+
+#[tauri::command]
+async fn account_get_session(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<AccountSessionView>, String> {
+    let Some(mut sess) = current_session_snapshot(&state) else {
+        return Ok(None);
+    };
+    let account = state.account.clone();
+    match account.fetch_me(&sess.token).await {
+        Ok((status, Some(profile))) if status.is_success() => {
+            if sess.apply_profile(&profile) {
+                if let Ok(mut g) = state.account_session.lock() {
+                    *g = Some(sess.clone());
+                }
+                let _ = save_stored_session(&state.data_dir, &sess);
+            }
+            let has_sse = state
+                .account_sse_task
+                .lock()
+                .ok()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            if !has_sse {
+                start_account_sse(app);
+            }
+            Ok(Some(sess.to_view()))
+        }
+        Ok((status, _)) if status == reqwest::StatusCode::UNAUTHORIZED => {
+            invalidate_session(&state);
+            Ok(None)
+        }
+        // Offline or transient 5xx: keep cached session view until next check
+        _ => Ok(Some(sess.to_view())),
+    }
+}
+
+#[tauri::command]
+async fn account_update_profile_name(
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<AccountSessionView, String> {
+    account_update_profile(state, Some(name), None, None, None, None).await
+}
+
+#[tauri::command]
+async fn account_update_profile(
+    state: tauri::State<'_, AppState>,
+    name: Option<String>,
+    avatar_url: Option<String>,
+    clear_avatar_url: Option<bool>,
+    avatar_seed: Option<String>,
+    clear_avatar_seed: Option<bool>,
+) -> Result<AccountSessionView, String> {
+    let Some(mut sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let url_patch: Option<Option<&str>> = if clear_avatar_url.unwrap_or(false) {
+        Some(None)
+    } else {
+        avatar_url.as_deref().map(Some)
+    };
+    let seed_patch: Option<Option<&str>> = if clear_avatar_seed.unwrap_or(false) {
+        Some(None)
+    } else {
+        avatar_seed.as_deref().map(Some)
+    };
+    let res = state
+        .account
+        .update_profile(&sess.token, name.as_deref(), url_patch, seed_patch)
+        .await;
+    let profile = handle_account_result(&state, res)?;
+    sess.apply_profile(&profile);
+    save_stored_session(&state.data_dir, &sess)?;
+    let view = sess.to_view();
+    if let Ok(mut g) = state.account_session.lock() {
+        *g = Some(sess);
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+async fn account_upload_avatar(
+    state: tauri::State<'_, AppState>,
+    base64_data: String,
+) -> Result<AccountSessionView, String> {
+    let Some(mut sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let trimmed = base64_data
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(&base64_data)
+        .trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| "Data gambar avatar tidak valid.".to_string())?;
+    let res = state.account.upload_avatar(&sess.token, bytes).await;
+    let profile = handle_account_result(&state, res)?;
+    sess.apply_profile(&profile);
+    save_stored_session(&state.data_dir, &sess)?;
+    let view = sess.to_view();
+    if let Ok(mut g) = state.account_session.lock() {
+        *g = Some(sess);
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+async fn account_delete_avatar(
+    state: tauri::State<'_, AppState>,
+) -> Result<AccountSessionView, String> {
+    let Some(mut sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state.account.delete_avatar(&sess.token).await;
+    let profile = handle_account_result(&state, res)?;
+    sess.apply_profile(&profile);
+    save_stored_session(&state.data_dir, &sess)?;
+    let view = sess.to_view();
+    if let Ok(mut g) = state.account_session.lock() {
+        *g = Some(sess);
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+async fn account_change_password(
+    state: tauri::State<'_, AppState>,
+    current_password: String,
+    new_password: String,
+    revoke_other_sessions: bool,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state
+        .account
+        .change_password(
+            &sess.token,
+            &current_password,
+            &new_password,
+            revoke_other_sessions,
+        )
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_delete_account(
+    state: tauri::State<'_, AppState>,
+    password: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state.account.delete_account(&sess.token, &password).await;
+    handle_account_result(&state, res)?;
+    invalidate_session(&state);
+    Ok(())
+}
+
+#[tauri::command]
+async fn account_register(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    username: String,
+    password: String,
+    device_name: String,
+    name: Option<String>,
+) -> Result<AccountSessionView, String> {
+    let account = state.account.clone();
+    account
+        .register(&username, &password, &device_name, name.as_deref())
+        .await?;
+    let sess = account.login(&username, &password, &device_name).await?;
+    save_stored_session(&state.data_dir, &sess)?;
+    let view = sess.to_view();
+    if let Ok(mut g) = state.account_session.lock() {
+        *g = Some(sess);
+    }
+    start_account_sse(app);
+    Ok(view)
+}
+
+#[tauri::command]
+async fn account_login(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    username: String,
+    password: String,
+    device_name: String,
+) -> Result<AccountSessionView, String> {
+    let account = state.account.clone();
+    let sess = account.login(&username, &password, &device_name).await?;
+    save_stored_session(&state.data_dir, &sess)?;
+    let view = sess.to_view();
+    if let Ok(mut g) = state.account_session.lock() {
+        *g = Some(sess);
+    }
+    start_account_sse(app);
+    Ok(view)
+}
+
+#[tauri::command]
+async fn account_logout(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let token = current_session_snapshot(&state).map(|s| s.token);
+    invalidate_session(&state);
+    if let Some(tok) = token {
+        state.account.logout(&tok).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn account_sync_library(
+    state: tauri::State<'_, AppState>,
+) -> Result<AccountSyncPayload, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state.account.sync_library(&sess.token, &sess.username).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_get_stats(state: tauri::State<'_, AppState>) -> Result<AccountStats, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state.account.get_stats(&sess.token).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_save_favorite(
+    state: tauri::State<'_, AppState>,
+    track: Track,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.save_favorite_track(&sess.token, &track).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_remove_favorite(
+    state: tauri::State<'_, AppState>,
+    track_id: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.remove_favorite_track(&sess.token, &track_id).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_save_album(
+    state: tauri::State<'_, AppState>,
+    album: AlbumSummary,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.save_album(&sess.token, &album).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_remove_album(
+    state: tauri::State<'_, AppState>,
+    album_id: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.remove_album(&sess.token, &album_id).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_create_playlist(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    description: Option<String>,
+    image: Option<String>,
+) -> Result<Playlist, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state
+        .account
+        .create_playlist(
+            &sess.token,
+            &name,
+            description.as_deref(),
+            image.as_deref(),
+            &sess.username,
+        )
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_rename_playlist(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    name: String,
+) -> Result<(), String> {
+    account_update_playlist(state, playlist_id, Some(name), None, None, None).await
+}
+
+#[tauri::command]
+async fn account_update_playlist(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    image: Option<String>,
+    clear_image: Option<bool>,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let img_patch: Option<Option<&str>> = if clear_image.unwrap_or(false) {
+        Some(None)
+    } else {
+        image.as_deref().map(Some)
+    };
+    let res = state
+        .account
+        .update_playlist(
+            &sess.token,
+            &playlist_id,
+            name.as_deref(),
+            description.as_deref(),
+            img_patch,
+        )
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_reorder_playlist_tracks(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    range_start: usize,
+    range_length: usize,
+    insert_before: usize,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state
+        .account
+        .reorder_playlist_tracks(
+            &sess.token,
+            &playlist_id,
+            range_start,
+            range_length,
+            insert_before,
+        )
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_delete_playlist(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.delete_playlist(&sess.token, &playlist_id).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_add_playlist_track(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    track: Track,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state
+        .account
+        .add_track_to_playlist(&sess.token, &playlist_id, &track)
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_remove_playlist_track(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    track_id: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state
+        .account
+        .remove_track_from_playlist(&sess.token, &playlist_id, &track_id)
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_record_history(
+    state: tauri::State<'_, AppState>,
+    event_id: String,
+    track: Track,
+    played_at: i64,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state
+        .account
+        .record_history(&sess.token, &event_id, &track, played_at)
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_clear_history(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.clear_history(&sess.token).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_get_devices(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<AccountDevice>, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(Vec::new());
+    };
+    let res = state.account.get_devices(&sess.token).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_rename_device(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    name: String,
+) -> Result<String, String> {
+    let Some(mut sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state
+        .account
+        .rename_device(&sess.token, &device_id, &name)
+        .await;
+    let clean = handle_account_result(&state, res)?;
+    if sess.device_id == device_id {
+        sess.device_name = clean.clone();
+        let _ = save_stored_session(&state.data_dir, &sess);
+        if let Ok(mut g) = state.account_session.lock() {
+            *g = Some(sess);
+        }
+    }
+    Ok(clean)
+}
+
+#[tauri::command]
+async fn account_revoke_device(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let is_self = sess.device_id == device_id;
+    let res = state.account.revoke_device(&sess.token, &device_id).await;
+    handle_account_result(&state, res)?;
+    if is_self {
+        invalidate_session(&state);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn account_get_player(
+    state: tauri::State<'_, AppState>,
+) -> Result<AccountPlayerSnapshot, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state.account.get_player(&sess.token).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn account_push_player(
+    state: tauri::State<'_, AppState>,
+    revision: i64,
+    track: Track,
+    youtube_id: String,
+    position_ms: i64,
+    playing: bool,
+    queue: Vec<Track>,
+    volume: Option<f64>,
+    shuffle: Option<bool>,
+    repeat: Option<String>,
+) -> Result<AccountPlayerSnapshot, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state
+        .account
+        .push_player(
+            &sess.token,
+            revision,
+            &track,
+            &youtube_id,
+            position_ms,
+            playing,
+            &queue,
+            volume.unwrap_or(1.0),
+            shuffle.unwrap_or(false),
+            repeat.as_deref().unwrap_or("off"),
+        )
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_transfer_device(
+    state: tauri::State<'_, AppState>,
+    revision: i64,
+    device_id: String,
+) -> Result<AccountPlayerSnapshot, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state
+        .account
+        .transfer_device(&sess.token, revision, &device_id)
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_send_player_command(
+    state: tauri::State<'_, AppState>,
+    revision: i64,
+    command_type: String,
+    value: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let res = state
+        .account
+        .send_player_command(&sess.token, revision, &command_type, value)
+        .await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_ack_player_command(
+    state: tauri::State<'_, AppState>,
+    command_id: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state
+        .account
+        .ack_player_command(&sess.token, &command_id)
+        .await;
+    handle_account_result(&state, res)
 }
 
 pub fn run() {
     let data_dir = resolve_data_dir();
     let settings_path = data_dir.join("desktop_settings.json");
     let initial_settings: DesktopSettings = read_json_file(&settings_path);
+    let initial_account_session = load_stored_session(&data_dir);
 
     let innertube = InnerTubeClient::new();
     let innertube_for_setup = innertube.clone();
 
     let app_state = AppState {
+        account: AccountClient::new(),
+        account_session: Mutex::new(initial_account_session),
+        account_sse_task: Mutex::new(None),
         innertube,
         spotify: SpotifyClient::new(),
         lyrics: LyricsClient::new(),
@@ -879,6 +1836,7 @@ pub fn run() {
         settings: Mutex::new(initial_settings),
         discord_client: Arc::new(Mutex::new(None)),
         is_exiting: AtomicBool::new(false),
+        pre_mini_bounds: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -895,6 +1853,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 innertube_for_setup.start_audio_proxy().await;
             });
+            start_account_sse(app.handle().clone());
 
             // Build native System Tray menu
             let open_item = MenuItem::with_id(app, "open", "Buka Blexsy", true, None::<&str>)?;
@@ -918,7 +1877,7 @@ pub fn run() {
                 ],
             )?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
                 .tooltip("Blexsy Music")
                 .show_menu_on_left_click(false)
@@ -1011,9 +1970,47 @@ pub fn run() {
             delete_download,
             open_downloads_folder,
             get_data_dir_path,
+            check_app_update,
+            open_external_url,
             clear_app_cache,
             update_discord_rpc,
+            set_tray_tooltip,
+            set_mini_player_mode,
             confirm_app_exit,
+            account_default_device_name,
+            account_get_session,
+            account_update_profile_name,
+            account_update_profile,
+            account_upload_avatar,
+            account_delete_avatar,
+            account_change_password,
+            account_delete_account,
+            account_register,
+            account_login,
+            account_logout,
+            account_sync_library,
+            account_get_stats,
+            account_save_favorite,
+            account_remove_favorite,
+            account_save_album,
+            account_remove_album,
+            account_create_playlist,
+            account_rename_playlist,
+            account_update_playlist,
+            account_reorder_playlist_tracks,
+            account_delete_playlist,
+            account_add_playlist_track,
+            account_remove_playlist_track,
+            account_record_history,
+            account_clear_history,
+            account_get_devices,
+            account_rename_device,
+            account_revoke_device,
+            account_get_player,
+            account_push_player,
+            account_transfer_device,
+            account_send_player_command,
+            account_ack_player_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Blexsy Tauri application");
@@ -1022,8 +2019,9 @@ pub fn run() {
 #[cfg(test)]
 mod download_helper_tests {
     use super::{
-        append_range_param, clamp_discord_text, compute_discord_timestamps,
-        sanitize_download_filename, strip_windows_verbatim_prefix, valid_discord_image_url,
+        append_range_param, clamp_discord_text, compute_discord_timestamps, is_newer_version,
+        parse_github_release_json, sanitize_download_filename, sanitize_tray_tooltip,
+        strip_windows_verbatim_prefix, valid_discord_image_url, validate_github_release_url,
     };
     use std::path::Path;
 
@@ -1083,5 +2081,63 @@ mod download_helper_tests {
             strip_windows_verbatim_prefix(Path::new(r"C:\Users\me\Music\song.m4a")),
             r"C:\Users\me\Music\song.m4a"
         );
+    }
+
+    #[test]
+    fn compares_release_semver_tags_accurately() {
+        assert!(is_newer_version("1.0.6", "1.0.7"));
+        assert!(is_newer_version("1.0.6", "v1.0.10"));
+        assert!(is_newer_version("1.0.6", "1.1.0"));
+        assert!(is_newer_version("1.0.6-beta.1", "1.0.6"));
+        assert!(!is_newer_version("1.0.6", "1.0.6"));
+        assert!(!is_newer_version("1.0.6", "v1.0.5"));
+        assert!(!is_newer_version("1.0.6", "1.0.6-rc.1"));
+        assert!(!is_newer_version("1.0.6", "invalid-tag"));
+    }
+
+    #[test]
+    fn parses_github_release_and_validates_urls() {
+        let payload = serde_json::json!({
+            "tag_name": "v1.0.7",
+            "name": "Blexsy 1.0.7",
+            "html_url": "https://github.com/ariblekk/blexsy-music/releases/tag/v1.0.7",
+            "body": "Perbaikan update checker",
+            "published_at": "2026-11-29T00:00:00Z",
+            "assets": [
+                {
+                    "name": "Blexsy_1.0.7_x64-setup.exe",
+                    "browser_download_url": "https://github.com/ariblekk/blexsy-music/releases/download/v1.0.7/Blexsy_1.0.7_x64-setup.exe"
+                },
+                {
+                    "name": "blexsy-1.0.7.apk",
+                    "browser_download_url": "https://github.com/ariblekk/blexsy-music/releases/download/v1.0.7/blexsy-1.0.7.apk"
+                }
+            ]
+        });
+        let info = parse_github_release_json("1.0.6", &payload).unwrap();
+        assert!(info.has_update);
+        assert_eq!(info.latest_version, "1.0.7");
+        assert_eq!(
+            info.release_url,
+            "https://github.com/ariblekk/blexsy-music/releases/tag/v1.0.7"
+        );
+        if cfg!(target_os = "windows") {
+            assert!(info.download_url.ends_with(".exe"));
+        }
+        assert!(validate_github_release_url("https://evil.example/a.exe").is_none());
+        assert!(validate_github_release_url(
+            "https://github.com/ariblekk/blexsy-music/releases/tag/1.0.7&calc"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn sanitizes_tray_tooltip_text() {
+        assert_eq!(sanitize_tray_tooltip("   "), "Blexsy Music");
+        assert_eq!(
+            sanitize_tray_tooltip("Blexsy — Song\nArtist"),
+            "Blexsy — Song Artist"
+        );
+        assert_eq!(sanitize_tray_tooltip(&"a".repeat(200)).len(), 120);
     }
 }

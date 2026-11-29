@@ -90,6 +90,14 @@ class AndroidBlexsyAudioPlayer(
                 InnerTubeService.resolveTrackStream(appContext, track, quality)
             } ?: throw java.io.IOException("Unable to resolve audio stream for track: ${track.displayTitle}")
 
+            val resolvedYtId = InnerTubeService.cachedVideoIdFor(track)
+            if (resolvedYtId != null) {
+                val cur = _currentTrack.value
+                if (cur != null && cur.id == trackId && cur.youtubeId != resolvedYtId) {
+                    _currentTrack.value = cur.copy(youtubeId = resolvedYtId)
+                }
+            }
+
             dataSpec.buildUpon()
                 .setUri(Uri.parse(streamUrl))
                 .setKey(trackId.ifBlank { ytId.ifBlank { streamUrl } })

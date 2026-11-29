@@ -39,6 +39,8 @@ fun PlaylistDetailScreen(
     player: BlexsyAudioPlayer,
     onBack: () -> Unit,
     onDeletePlaylist: (() -> Unit)? = null,
+    onEditPlaylist: ((name: String, description: String, image: String?) -> Unit)? = null,
+    onReorderTrack: ((fromIndex: Int, toIndex: Int) -> Unit)? = null,
     favorites: List<Track> = emptyList(),
     onToggleFavorite: ((Track) -> Unit)? = null,
     onTrackOptions: (Track, List<Track>) -> Unit,
@@ -46,6 +48,10 @@ fun PlaylistDetailScreen(
     bottomNav: (@Composable () -> Unit)? = null
 ) {
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showEditDialog by remember { mutableStateOf(false) }
+    var editName by remember(title) { mutableStateOf(title) }
+    var editDesc by remember(description) { mutableStateOf(description.orEmpty()) }
+    var editImage by remember(imageUrl) { mutableStateOf(imageUrl.orEmpty()) }
     val activeTrack by player.currentTrack.collectAsState()
     val isPlaying by player.isPlaying.collectAsState()
     val listState = rememberLazyListState()
@@ -111,6 +117,24 @@ fun PlaylistDetailScreen(
                             )
                         }
                         Spacer(modifier = Modifier.weight(1f))
+                        if (onEditPlaylist != null) {
+                            IconButton(
+                                onClick = {
+                                    editName = title
+                                    editDesc = description.orEmpty()
+                                    editImage = imageUrl.orEmpty()
+                                    showEditDialog = true
+                                },
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    imageVector = IcPencilSimple,
+                                    contentDescription = "Edit playlist",
+                                    tint = BlexsyColors.TextPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
                         if (onDeletePlaylist != null) {
                             IconButton(
                                 onClick = { showDeleteConfirm = true },
@@ -212,15 +236,50 @@ fun PlaylistDetailScreen(
                         items(8) { SkeletonTrackRow() }
                     } else {
                         itemsIndexed(tracks) { index, track ->
-                            TrackTile(
-                                track = track,
-                                index = index,
-                                isPlayingThis = activeTrack?.id == track.id,
-                                isFavorite = favorites.any { it.id == track.id },
-                                onToggleFavorite = onToggleFavorite?.let { cb -> { cb(track) } },
-                                onClick = { player.play(track, tracks, title) },
-                                onMore = { onTrackOptions(track, tracks) }
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    TrackTile(
+                                        track = track,
+                                        index = index,
+                                        isPlayingThis = activeTrack?.id == track.id,
+                                        isFavorite = favorites.any { it.id == track.id },
+                                        onToggleFavorite = onToggleFavorite?.let { cb -> { cb(track) } },
+                                        onClick = { player.play(track, tracks, title) },
+                                        onMore = { onTrackOptions(track, tracks) }
+                                    )
+                                }
+                                if (onReorderTrack != null && tracks.size > 1) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        IconButton(
+                                            onClick = { onReorderTrack(index, index - 1) },
+                                            enabled = index > 0,
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = IcCaretUp,
+                                                contentDescription = "Pindah ke atas",
+                                                tint = if (index > 0) BlexsyColors.TextSecondary else BlexsyColors.TextTertiary.copy(alpha = 0.35f),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onReorderTrack(index, index + 1) },
+                                            enabled = index < tracks.lastIndex,
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = IcCaretDown,
+                                                contentDescription = "Pindah ke bawah",
+                                                tint = if (index < tracks.lastIndex) BlexsyColors.TextSecondary else BlexsyColors.TextTertiary.copy(alpha = 0.35f),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -352,15 +411,50 @@ fun PlaylistDetailScreen(
                     items(8) { SkeletonTrackRow() }
                 } else {
                     itemsIndexed(tracks) { index, track ->
-                        TrackTile(
-                            track = track,
-                            index = index,
-                            isPlayingThis = activeTrack?.id == track.id,
-                            isFavorite = favorites.any { it.id == track.id },
-                            onToggleFavorite = onToggleFavorite?.let { cb -> { cb(track) } },
-                            onClick = { player.play(track, tracks, title) },
-                            onMore = { onTrackOptions(track, tracks) }
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                TrackTile(
+                                    track = track,
+                                    index = index,
+                                    isPlayingThis = activeTrack?.id == track.id,
+                                    isFavorite = favorites.any { it.id == track.id },
+                                    onToggleFavorite = onToggleFavorite?.let { cb -> { cb(track) } },
+                                    onClick = { player.play(track, tracks, title) },
+                                    onMore = { onTrackOptions(track, tracks) }
+                                )
+                            }
+                            if (onReorderTrack != null && tracks.size > 1) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    IconButton(
+                                        onClick = { onReorderTrack(index, index - 1) },
+                                        enabled = index > 0,
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = IcCaretUp,
+                                            contentDescription = "Pindah ke atas",
+                                            tint = if (index > 0) BlexsyColors.TextSecondary else BlexsyColors.TextTertiary.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onReorderTrack(index, index + 1) },
+                                        enabled = index < tracks.lastIndex,
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = IcCaretDown,
+                                            contentDescription = "Pindah ke bawah",
+                                            tint = if (index < tracks.lastIndex) BlexsyColors.TextSecondary else BlexsyColors.TextTertiary.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -406,6 +500,24 @@ fun PlaylistDetailScreen(
                             .weight(1f)
                             .graphicsLayer { alpha = topBarAlpha }
                     )
+                    if (onEditPlaylist != null) {
+                        IconButton(
+                            onClick = {
+                                editName = title
+                                editDesc = description.orEmpty()
+                                editImage = imageUrl.orEmpty()
+                                showEditDialog = true
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = IcPencilSimple,
+                                contentDescription = "Edit playlist",
+                                tint = BlexsyColors.TextPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                     if (onDeletePlaylist != null) {
                         IconButton(
                             onClick = { showDeleteConfirm = true },
@@ -461,6 +573,58 @@ fun PlaylistDetailScreen(
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) {
                     Text(stringResource(R.string.playlist_delete_dialog_dismiss), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(12.dp)
+        )
+    }
+
+    if (showEditDialog && onEditPlaylist != null) {
+        AlertDialog(
+            onDismissRequest = { showEditDialog = false },
+            title = { Text("Edit Playlist", style = BlexsyTypography.SectionTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = editName,
+                        onValueChange = { if (it.length <= 200) editName = it },
+                        label = { Text("Nama Playlist") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editDesc,
+                        onValueChange = { if (it.length <= 500) editDesc = it },
+                        label = { Text("Deskripsi (opsional)") },
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editImage,
+                        onValueChange = { editImage = it },
+                        label = { Text("URL Sampul HTTPS (opsional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                BlexsyButton(
+                    text = "Simpan",
+                    onClick = {
+                        val cleanName = editName.trim()
+                        if (cleanName.isNotEmpty()) {
+                            onEditPlaylist(cleanName, editDesc.trim(), editImage.trim().ifEmpty { null })
+                            showEditDialog = false
+                        }
+                    },
+                    size = ButtonSize.Sm
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDialog = false }) {
+                    Text("Batal", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
