@@ -66,7 +66,6 @@ private enum class LibraryFilterTab(val label: String) {
 internal fun LibraryTab(
     contentTopPadding: androidx.compose.ui.unit.Dp,
     contentBottomPadding: androidx.compose.ui.unit.Dp,
-    isLoading: Boolean,
     favorites: List<Track>,
     playlists: List<Playlist>,
     savedAlbums: List<AlbumSummary> = emptyList(),
@@ -76,14 +75,6 @@ internal fun LibraryTab(
     onOpenAlbum: (String) -> Unit = {},
     onOpenArtist: (String) -> Unit = {}
 ) {
-    if (isLoading) {
-        LibrarySkeleton(
-            topPadding = contentTopPadding,
-            bottomPadding = contentBottomPadding
-        )
-        return
-    }
-
     val layout = rememberBlexsyLayoutSpec()
     val crateColumns = if (!layout.isTablet) 1 else if (layout.isExpanded) 3 else 2
 

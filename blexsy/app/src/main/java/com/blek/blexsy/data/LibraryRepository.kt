@@ -65,6 +65,11 @@ class LibraryRepository(
         }
         _followedArtists.value = next
         storage.writeFollowedArtists(next)
+        if (exists) {
+            BlexsyAccountManager.pushRemoveArtistAsync(artist.id)
+        } else {
+            BlexsyAccountManager.pushSaveArtistAsync(artist)
+        }
     }
 
     fun toggleSaveAlbum(album: AlbumSummary) {
@@ -221,8 +226,9 @@ class LibraryRepository(
     fun mergeBlexsyAccountSync(
         cloudPlaylists: List<Playlist>,
         cloudHistory: List<Track>,
-        cloudFavorites: List<Track> = emptyList(),
-        cloudAlbums: List<AlbumSummary> = emptyList(),
+        cloudFavorites: List<Track>? = null,
+        cloudAlbums: List<AlbumSummary>? = null,
+        cloudArtists: List<ArtistSummary>? = null,
         cloudStats: BlexsyAccountStats? = null
     ) {
         val incomingIds = cloudPlaylists.map { it.id }.toSet()
@@ -233,14 +239,22 @@ class LibraryRepository(
         if (cloudHistory.isNotEmpty()) {
             mergeCloudRecentTracks(cloudHistory)
         }
-        if (cloudFavorites.isNotEmpty()) {
-            val mergedFavs = (cloudFavorites + _favorites.value).distinctBy { it.id }
+        if (cloudFavorites != null) {
+            val localOnlyFavs = _favorites.value.filter { BlexsyAccountRules.detectTrackSource(it.id) == null }
+            val mergedFavs = (cloudFavorites + localOnlyFavs).distinctBy { it.id }
             writeFavorites(mergedFavs)
         }
-        if (cloudAlbums.isNotEmpty()) {
-            val mergedAlbums = (cloudAlbums + _savedAlbums.value).distinctBy { it.id }
+        if (cloudAlbums != null) {
+            val localOnlyAlbums = _savedAlbums.value.filter { !BlexsyAccountRules.isSpotifyAlbumId(it.id) }
+            val mergedAlbums = (cloudAlbums + localOnlyAlbums).distinctBy { it.id }
             _savedAlbums.value = mergedAlbums
             storage.writeSavedAlbums(mergedAlbums)
+        }
+        if (cloudArtists != null) {
+            val localOnlyArtists = _followedArtists.value.filter { !BlexsyAccountRules.isSpotifyArtistId(it.id) }
+            val mergedArtists = (cloudArtists + localOnlyArtists).distinctBy { it.id }
+            _followedArtists.value = mergedArtists
+            storage.writeFollowedArtists(mergedArtists)
         }
         if (cloudStats != null && cloudStats.topTracks.isNotEmpty()) {
             val mergedCounts = _playCounts.value.toMutableMap()

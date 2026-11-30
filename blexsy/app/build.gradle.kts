@@ -12,8 +12,8 @@ android {
         applicationId = "com.blek.blexsy"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0.6"
+        versionCode = 4
+        versionName = "1.0.8"
     }
 
     splits {
@@ -52,6 +52,12 @@ android {
         buildConfig = true
     }
 
+    sourceSets {
+        getByName("main") {
+            assets.directories.add(layout.buildDirectory.dir("generated/changelogs/assets").get().asFile.absolutePath)
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -67,6 +73,18 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+val syncChangelogsAsset = tasks.register<Copy>("syncChangelogsAsset") {
+    val rootChangelog = rootProject.file("../changelogs.md")
+    if (rootChangelog.exists()) {
+        from(rootChangelog)
+        into(layout.buildDirectory.dir("generated/changelogs/assets"))
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncChangelogsAsset)
 }
 
 dependencies {

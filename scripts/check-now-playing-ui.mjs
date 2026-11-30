@@ -262,7 +262,6 @@ assert(/@media\s*\(max-width:\s*1120px\)\s*\{[^}]*\.library-sidebar\s*\{[^}]*wid
   const { DeviceConnectPopover } = load("../src/components/device-connect-popover.tsx", []);
   let transferred = null;
   let resumed = false;
-  let sentCmd = null;
   const tree = DeviceConnectPopover({
     anchor: "bottom",
     session: { userId: "u1", username: "ari", name: "Ari", createdAt: 0, deviceId: "dev-pc", deviceName: "Blexsy PC", expiresAt: 0 },
@@ -282,21 +281,18 @@ assert(/@media\s*\(max-width:\s*1120px\)\s*\{[^}]*\.library-sidebar\s*\{[^}]*wid
     onRefresh() {},
     onTransfer: (id) => { transferred = id; },
     onResumeHere: () => { resumed = true; },
-    onSendCommand: (c) => { sentCmd = c; },
     onOpenAccount() {},
     onClose() {},
   });
   const all = nodes(tree);
   assert(all.some((n) => n.props?.children === "Galaxy S24"), "Active remote device must appear as current device");
-  const pauseBtn = all.find((n) => n.props?.["aria-label"] === "Jeda perangkat aktif");
-  assert(pauseBtn, "Remote pause button must appear when another device is playing");
-  pauseBtn.props.onClick();
-  assert.equal(sentCmd, "pause");
-  const selfBtn = all.find((n) => n.props?.className === "device-connect-item");
-  assert(selfBtn, "Other device row must appear");
-  selfBtn.props.onClick();
+  assert(!all.some((n) => n.props?.["aria-label"] === "Jeda perangkat aktif"), "Retired remote command buttons must be removed");
+  const resumeBtn = all.find((n) => n.props?.className === "btn-primary device-connect-resume-btn");
+  assert(resumeBtn, "Resume-here handoff button must appear when another device is playing");
+  resumeBtn.props.onClick();
   assert.equal(resumed, true);
   assert.equal(transferred, null);
   assert(app.includes("DeviceConnectPopover") && app.includes("MonitorSpeaker"), "App must wire DeviceConnectPopover in navbar & player bar");
+  assert(!app.includes("account_send_player_command") && !app.includes("account_ack_player_command"), "Retired 410 player command invocations must be removed");
 }
 console.log("Full Lyrics, RightDock sticky tabs, and extracted player checks passed");

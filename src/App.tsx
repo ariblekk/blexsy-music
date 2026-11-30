@@ -70,7 +70,6 @@ import {
 import type {
   AccountDevice,
   AccountPlayerSnapshot,
-  AccountRemoteCommand,
   AccountSessionView,
   AccountSseEvent,
   AccountStats,
@@ -133,7 +132,6 @@ export default function App() {
 
   // Home & Catalog Data
   const [homeFeed, setHomeFeed] = useState<HomeFeedData | null>(null);
-  const [isLoadingHome, setIsLoadingHome] = useState(true);
   const [browseCategories, setBrowseCategories] = useState<BrowseCategory[]>([]);
 
   // Search State
@@ -177,8 +175,7 @@ export default function App() {
   const accountLastPushedRevisionRef = useRef(0);
   const accountPlayerRef = useRef<AccountPlayerSnapshot | null>(null);
   const yieldedToRemoteRef = useRef(false);
-  const localClaimPendingRef = useRef(false);
-  const handledCmdIdsRef = useRef<Set<string>>(new Set());
+  const ownershipRequestsRef = useRef(0);
 
   // Audio Player State
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
@@ -191,7 +188,6 @@ export default function App() {
   const [radioError, setRadioError] = useState<string | null>(null);
   const [radioRetryAt, setRadioRetryAt] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isBuffering, setIsBuffering] = useState(false);
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
   const [repeatMode, setRepeatMode] = useState<"ALL" | "ONE" | "OFF">("ALL");
@@ -289,7 +285,10 @@ export default function App() {
     applyAudioNodes,
     prefetchTrackStream,
     resolveOrPrefetchStream,
+    invalidatePrefetchCache,
   } = useAudioEngine(audioRef);
+  const playbackRequestIdRef = useRef(0);
+  const playbackRetryRef = useRef<{ trackId: string; count: number } | null>(null);
   const lastPrefetchedTrackIdRef = useRef<string | null>(null);
   const waitingForRadioRef = useRef(false);
   const radioSessionRef = useRef(0);
@@ -500,13 +499,10 @@ export default function App() {
       }
 
       try {
-        setIsLoadingHome(true);
         const feed = await invoke<HomeFeedData>("get_home_feed");
         setHomeFeed(feed);
       } catch {
         // Ignore network error
-      } finally {
-        setIsLoadingHome(false);
       }
 
       invoke<BrowseCategory[]>("get_browse_categories")
@@ -554,17 +550,46 @@ export default function App() {
     [showToast]
   );
 
+  const ensurePlaybackOwnership = useCallback(async () => {
+    if (!accountSession) return;
+    ownershipRequestsRef.current++;
+    try {
+      let snap = await invoke<AccountPlayerSnapshot>("account_get_player");
+      if (snap.deviceId !== accountSession.deviceId) {
+        snap = await invoke<AccountPlayerSnapshot>("account_transfer_device", {
+          revision: snap.revision,
+          deviceId: accountSession.deviceId,
+        });
+      }
+      if (snap.conflict || snap.deviceId !== accountSession.deviceId) {
+        throw new Error("Pemutaran sudah berpindah perangkat. Coba Putar di sini lagi.");
+      }
+      if (snap.revision < accountPlayerRevisionRef.current) {
+        throw new Error("Status perangkat berubah. Coba lagi.");
+      }
+      accountPlayerRevisionRef.current = snap.revision;
+      accountPlayerRef.current = snap;
+      setAccountPlayer(snap);
+      yieldedToRemoteRef.current = false;
+    } finally {
+      ownershipRequestsRef.current--;
+    }
+  }, [accountSession]);
+
   // Load and play a track at a specific queue index
   const loadAndPlayQueueIndex = useCallback(
     async (
       targetQueue: Track[],
       targetIdx: number,
       startPosMs = 0,
-      autoPlay = true
+      autoPlay = true,
+      forceRefresh = false
     ) => {
       if (targetIdx < 0 || targetIdx >= targetQueue.length) return;
+      const reqId = ++playbackRequestIdRef.current;
       waitingForRadioRef.current = false;
       const track = targetQueue[targetIdx];
+      playbackRetryRef.current = { trackId: track.id, count: forceRefresh ? 1 : 0 };
       setCurrentTrack(track);
       setQueueIndex(targetIdx);
       setPositionMs(startPosMs);
@@ -574,9 +599,17 @@ export default function App() {
 
       if (!autoPlay) return;
 
-      setIsBuffering(true);
       try {
-        const res = await resolveOrPrefetchStream(track);
+        await ensurePlaybackOwnership();
+      } catch (err) {
+        if (reqId === playbackRequestIdRef.current) showToast(String(err));
+        return;
+      }
+      if (reqId !== playbackRequestIdRef.current) return;
+
+      try {
+        const res = await resolveOrPrefetchStream(track, forceRefresh);
+        if (reqId !== playbackRequestIdRef.current) return;
         const updatedTrack: Track = { ...track, youtubeId: res.youtubeId };
         setCurrentTrack(updatedTrack);
 
@@ -598,17 +631,31 @@ export default function App() {
             }
           }
           await audioEl.play();
+          if (reqId !== playbackRequestIdRef.current) return;
           setIsPlaying(true);
         }
       } catch (err) {
+        if (reqId !== playbackRequestIdRef.current) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (!forceRefresh) {
+          invalidatePrefetchCache(track.id);
+          await loadAndPlayQueueIndexRef.current(
+            targetQueue,
+            targetIdx,
+            startPosMs,
+            autoPlay,
+            true
+          );
+          return;
+        }
         showToast(`Gagal memutar: ${String(err)}`);
         setIsPlaying(false);
-      } finally {
-        setIsBuffering(false);
       }
     },
     [
+      ensurePlaybackOwnership,
       ensureWebAudioChain,
+      invalidatePrefetchCache,
       isMuted,
       resolveOrPrefetchStream,
       settings.audioNormalization,
@@ -751,7 +798,7 @@ export default function App() {
     [currentTrack, fetchAndAppendRadio, loadAndPlayQueueIndex, resetRadioSession, showToast]
   );
 
-  const togglePlayPause = useCallback(() => {
+  const togglePlayPause = useCallback(async () => {
     waitingForRadioRef.current = false;
     const audioEl = audioRef.current;
     if (!audioEl || !currentTrack) return;
@@ -761,6 +808,14 @@ export default function App() {
     }
     const targetVol = isMuted ? 0 : volume;
     if (audioEl.paused || audioFadeRef.current.isPausing) {
+      const reqId = ++playbackRequestIdRef.current;
+      try {
+        await ensurePlaybackOwnership();
+      } catch (err) {
+        showToast(String(err));
+        return;
+      }
+      if (reqId !== playbackRequestIdRef.current) return;
       const wasPaused = audioEl.paused;
       audioFadeRef.current.cancel();
       ensureWebAudioChain(
@@ -786,6 +841,7 @@ export default function App() {
     }
   }, [
     currentTrack,
+    ensurePlaybackOwnership,
     ensureWebAudioChain,
     isMuted,
     loadAndPlayQueueIndex,
@@ -795,6 +851,7 @@ export default function App() {
     settings.audioNormalization,
     settings.eqBands,
     settings.eqEnabled,
+    showToast,
     volume,
   ]);
 
@@ -1114,12 +1171,18 @@ export default function App() {
   const applyRemotePlayerSnapshot = useCallback(
     (snap: AccountPlayerSnapshot, devicesList?: AccountDevice[]) => {
       const prev = accountPlayerRef.current;
+      if (prev && snap.revision < prev.revision) return;
       accountPlayerRevisionRef.current = snap.revision;
       accountPlayerRef.current = snap;
       setAccountPlayer(snap);
 
       const myDeviceId = accountSession?.deviceId;
-      if (!myDeviceId || localClaimPendingRef.current) return;
+      if (!myDeviceId) return;
+      if (snap.deviceId && snap.deviceId !== myDeviceId) {
+        if (ownershipRequestsRef.current === 0) ++playbackRequestIdRef.current;
+        waitingForRadioRef.current = false;
+        yieldedToRemoteRef.current = true;
+      }
 
       const audioEl = audioRef.current;
       const locallyPlaying = Boolean(audioEl && !audioEl.paused);
@@ -1141,7 +1204,7 @@ export default function App() {
           (devicesList || accountDevicesRef.current).find((d) => d.id === snap.deviceId)?.name ||
           "perangkat lain";
         showToast(`Dijeda — sedang diputar di ${devName}`);
-      } else if (action === "takeover_play" && snap.state?.track) {
+      } else if (action === "takeover_play" && ownershipRequestsRef.current === 0 && snap.state?.track) {
         yieldedToRemoteRef.current = false;
         accountLastPushedRevisionRef.current = snap.revision;
         const st = snap.state;
@@ -1193,7 +1256,7 @@ export default function App() {
         await refreshAccountDevicesAndPlayer();
         if (!silent) {
           showToast(
-            `Tersinkron: ${cloud.favorites.length} disukai, ${cloud.playlists.length} playlist & ${cloud.savedAlbums.length} album`
+            `Tersinkron: ${cloud.favorites?.length ?? 0} disukai, ${cloud.playlists.length} playlist, ${cloud.savedAlbums?.length ?? 0} album & ${cloud.followedArtists?.length ?? 0} artis`
           );
         }
       } catch (err) {
@@ -1316,7 +1379,6 @@ export default function App() {
     accountPlayerRevisionRef.current = 0;
     accountLastPushedRevisionRef.current = 0;
     yieldedToRemoteRef.current = false;
-    localClaimPendingRef.current = false;
     showToast("Keluar dari akun Blexsy");
   }, [showToast]);
 
@@ -1389,44 +1451,14 @@ export default function App() {
     [showToast]
   );
 
-  const handleAccountSendCommand = useCallback(
-    async (commandType: string, value?: unknown) => {
-      if (!accountSession) return;
-      try {
-        await invoke("account_send_player_command", {
-          revision: accountPlayerRevisionRef.current,
-          commandType,
-          value: value === undefined ? null : value,
-        });
-      } catch (err) {
-        showToast(String(err));
-      }
-    },
-    [accountSession, showToast]
-  );
-
   const handleAccountResumeHere = useCallback(async () => {
     if (!accountSession) return;
     try {
-      let snap = await invoke<AccountPlayerSnapshot>("account_get_player");
-      accountPlayerRevisionRef.current = snap.revision;
-      accountPlayerRef.current = snap;
-      setAccountPlayer(snap);
-      if (!snap.state?.track) {
+      await ensurePlaybackOwnership();
+      const snap = accountPlayerRef.current;
+      if (!snap?.state?.track) {
         showToast("Belum ada pemutaran tersimpan di akun.");
         return;
-      }
-      yieldedToRemoteRef.current = false;
-      localClaimPendingRef.current = true;
-      if (snap.deviceId && snap.deviceId !== accountSession.deviceId) {
-        snap = await invoke<AccountPlayerSnapshot>("account_transfer_device", {
-          revision: snap.revision,
-          deviceId: accountSession.deviceId,
-        });
-        accountPlayerRevisionRef.current = snap.revision;
-        accountLastPushedRevisionRef.current = snap.revision;
-        accountPlayerRef.current = snap;
-        setAccountPlayer(snap);
       }
       const st = snap.state;
       if (!st) return;
@@ -1449,10 +1481,8 @@ export default function App() {
       showToast(`Melanjutkan "${st.track.title}" di perangkat ini`);
     } catch (err) {
       showToast(String(err));
-    } finally {
-      localClaimPendingRef.current = false;
     }
-  }, [accountSession, loadAndPlayQueueIndex, resetRadioSession, showToast]);
+  }, [accountSession, ensurePlaybackOwnership, loadAndPlayQueueIndex, resetRadioSession, showToast]);
 
   const handleAccountTransferDevice = useCallback(
     async (targetDeviceId: string) => {
@@ -1462,10 +1492,15 @@ export default function App() {
           revision: accountPlayerRevisionRef.current,
           deviceId: targetDeviceId,
         });
+        if (snap.conflict || snap.deviceId !== targetDeviceId) {
+          applyRemotePlayerSnapshot(snap);
+          throw new Error("Gagal memindahkan pemutaran. Coba lagi.");
+        }
         accountPlayerRevisionRef.current = snap.revision;
         accountLastPushedRevisionRef.current = snap.revision;
         accountPlayerRef.current = snap;
         setAccountPlayer(snap);
+        if (targetDeviceId !== accountSession.deviceId) ++playbackRequestIdRef.current;
         if (targetDeviceId !== accountSession.deviceId && audioRef.current && !audioRef.current.paused) {
           yieldedToRemoteRef.current = true;
           setIsPlaying(false);
@@ -1477,17 +1512,45 @@ export default function App() {
         showToast(String(err));
       }
     },
-    [accountSession, refreshAccountDevicesAndPlayer, showToast]
+    [accountSession, applyRemotePlayerSnapshot, refreshAccountDevicesAndPlayer, showToast]
   );
 
-  // Refresh devices & remote player whenever user opens Profile tab while signed in
+  const refreshAccountProfile = useCallback(() => {
+    invoke<AccountSessionView | null>("account_get_session")
+      .then((fresh) => {
+        if (!fresh) return;
+        setAccountSession((prev) => {
+          if (
+            prev &&
+            prev.userId === fresh.userId &&
+            prev.name === fresh.name &&
+            prev.avatarUrl === fresh.avatarUrl &&
+            prev.avatarSeed === fresh.avatarSeed &&
+            prev.deviceName === fresh.deviceName
+          ) {
+            return prev;
+          }
+          return fresh;
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  // Refresh profile, devices & remote player whenever user opens Profile tab while signed in
   useEffect(() => {
-    if (!accountSession || activeTab !== "profile" || currentRoute.kind !== "tab") return;
+    if (!accountSession?.userId || activeTab !== "profile" || currentRoute.kind !== "tab") return;
+    refreshAccountProfile();
     refreshAccountDevicesAndPlayer();
     invoke<AccountStats>("account_get_stats")
       .then(setAccountStats)
       .catch(() => {});
-  }, [accountSession, activeTab, currentRoute.kind, refreshAccountDevicesAndPlayer]);
+  }, [
+    accountSession?.userId,
+    activeTab,
+    currentRoute.kind,
+    refreshAccountDevicesAndPlayer,
+    refreshAccountProfile,
+  ]);
 
   // Low-frequency fallback polling (primary real-time sync arrives via SSE /v1/me/events)
   useEffect(() => {
@@ -1502,9 +1565,9 @@ export default function App() {
     return () => clearInterval(interval);
   }, [accountSession, applyRemotePlayerSnapshot]);
 
-  // Push active playback state to /v1/me/player (explicit play claims ownership; heartbeat yields on conflict)
+  // State writes never claim ownership; only explicit transfer before audio starts may do that.
   const pushAccountPlayerState = useCallback(
-    async (forceClaim: boolean) => {
+    async () => {
       if (!accountSession) return;
       const cur = latestSnapshotRef.current;
       const track = cur.currentTrack;
@@ -1516,17 +1579,9 @@ export default function App() {
       const effectiveVol = isMuted ? 0 : volume;
       const repeatWire = repeatMode === "ONE" ? "track" : repeatMode === "ALL" ? "context" : "off";
 
-      // If we were just paused because another device took over, do NOT push playing=false back
-      if (!playingNow && yieldedToRemoteRef.current) return;
-      if (playingNow) {
-        yieldedToRemoteRef.current = false;
-      }
-
-      if (forceClaim && playingNow) {
-        localClaimPendingRef.current = true;
-      }
+      if (yieldedToRemoteRef.current || accountPlayerRef.current?.deviceId !== accountSession.deviceId) return;
       try {
-        let snap = await invoke<AccountPlayerSnapshot>("account_push_player", {
+        const snap = await invoke<AccountPlayerSnapshot>("account_push_player", {
           revision: accountPlayerRevisionRef.current,
           track,
           youtubeId: track.youtubeId,
@@ -1538,113 +1593,74 @@ export default function App() {
           repeat: repeatWire,
         });
         if (snap.conflict) {
-          if (forceClaim && playingNow) {
-            snap = await invoke<AccountPlayerSnapshot>("account_push_player", {
-              revision: snap.revision,
-              track,
-              youtubeId: track.youtubeId,
-              positionMs: Math.floor(latestPositionMsRef.current),
-              playing: true,
-              queue: upcoming,
-              volume: effectiveVol,
-              shuffle: false,
-              repeat: repeatWire,
-            });
-            accountPlayerRevisionRef.current = snap.revision;
-            accountLastPushedRevisionRef.current = snap.revision;
-            accountPlayerRef.current = snap;
-            setAccountPlayer(snap);
-          } else {
-            // Heartbeat hit a 409 conflict: another device took over -> pause gracefully
-            localClaimPendingRef.current = false;
-            applyRemotePlayerSnapshot(snap);
-          }
+          applyRemotePlayerSnapshot(snap);
           return;
         }
+        if (snap.revision < accountPlayerRevisionRef.current) return;
         accountPlayerRevisionRef.current = snap.revision;
         accountLastPushedRevisionRef.current = snap.revision;
         accountPlayerRef.current = snap;
         setAccountPlayer(snap);
       } catch {
         // Best-effort cloud player sync
-      } finally {
-        localClaimPendingRef.current = false;
       }
     },
     [accountSession, applyRemotePlayerSnapshot, isMuted, repeatMode, volume]
   );
 
-  // Real-time SSE listener (/v1/me/events) for instant device handoff, auto-pause, & remote commands
-  const remoteCmdHandlersRef = useRef<{
-    togglePlayPause: () => void;
-    playNext: () => void;
-    playPrevious: () => void;
-    seekToMs: (ms: number) => void;
-    handleVolumeUpdate: (vol: number) => void;
-    pushAccountPlayerState: (forceClaim: boolean) => Promise<void>;
-  } | null>(null);
+  const syncAccountLibraryRef = useRef(syncAccountLibrary);
+  syncAccountLibraryRef.current = syncAccountLibrary;
+  const lastSsePlayerRevRef = useRef<number | null>(null);
+  const lastSseLibrarySyncAtRef = useRef(0);
 
+  // Real-time SSE listener (/v1/me/events) for instant device handoff, auto-pause, & library/profile sync
   useEffect(() => {
-    if (!accountSession) return;
+    if (!accountSession) {
+      lastSsePlayerRevRef.current = null;
+      return;
+    }
     let disposed = false;
     let unlistenSse: (() => void) | null = null;
     let unlistenRevoked: (() => void) | null = null;
+    let librarySyncTimer: number | null = null;
+    let seenInitialSync = false;
+
+    const scheduleSilentSync = () => {
+      const now = Date.now();
+      const waitMs = Math.max(350, 2000 - (now - lastSseLibrarySyncAtRef.current));
+      if (librarySyncTimer !== null) window.clearTimeout(librarySyncTimer);
+      librarySyncTimer = window.setTimeout(() => {
+        librarySyncTimer = null;
+        if (disposed) return;
+        lastSseLibrarySyncAtRef.current = Date.now();
+        refreshAccountProfile();
+        syncAccountLibraryRef.current(true).catch(() => {});
+      }, waitMs);
+    };
 
     listen<AccountSseEvent>("account-sse-event", (ev) => {
       if (disposed) return;
       const payload = ev.payload;
+      const incomingRev = payload.player?.revision ?? null;
+      const isPlayerRevChange =
+        incomingRev !== null &&
+        lastSsePlayerRevRef.current !== null &&
+        incomingRev !== lastSsePlayerRevRef.current;
+      if (incomingRev !== null) {
+        lastSsePlayerRevRef.current = incomingRev;
+      }
+
+      if (payload.event === "sync") {
+        if (seenInitialSync) {
+          scheduleSilentSync();
+        }
+        seenInitialSync = true;
+      } else if (payload.event === "change" && !isPlayerRevChange) {
+        scheduleSilentSync();
+      }
+
       if (payload.player) {
         applyRemotePlayerSnapshot(payload.player);
-      }
-      if (payload.commands && payload.commands.length > 0) {
-        let executedAny = false;
-        for (const cmd of payload.commands as AccountRemoteCommand[]) {
-          if (!cmd.id || handledCmdIdsRef.current.has(cmd.id)) continue;
-          handledCmdIdsRef.current.add(cmd.id);
-          if (handledCmdIdsRef.current.size > 200) {
-            handledCmdIdsRef.current.clear();
-            handledCmdIdsRef.current.add(cmd.id);
-          }
-          const h = remoteCmdHandlersRef.current;
-          const audioEl = audioRef.current;
-          const locallyPlaying = Boolean(
-            audioEl && !audioEl.paused && !audioFadeRef.current.isPausing
-          );
-          switch (cmd.commandType) {
-            case "play":
-              if (!locallyPlaying) h?.togglePlayPause();
-              break;
-            case "pause":
-              if (locallyPlaying) h?.togglePlayPause();
-              break;
-            case "next":
-              h?.playNext();
-              break;
-            case "previous":
-              h?.playPrevious();
-              break;
-            case "seek":
-              if (typeof cmd.value === "number") h?.seekToMs(cmd.value);
-              break;
-            case "volume":
-              if (typeof cmd.value === "number") h?.handleVolumeUpdate(cmd.value);
-              break;
-            case "repeat":
-              if (cmd.value === "track") setRepeatMode("ONE");
-              else if (cmd.value === "context") setRepeatMode("ALL");
-              else setRepeatMode("OFF");
-              break;
-            default:
-              break;
-          }
-          executedAny = true;
-          invoke("account_ack_player_command", { commandId: cmd.id }).catch(() => {});
-        }
-        if (executedAny) {
-          setTimeout(() => {
-            remoteCmdHandlersRef.current?.pushAccountPlayerState(false);
-          }, 350);
-        }
       }
     }).then((fn) => {
       if (disposed) fn();
@@ -1665,31 +1681,25 @@ export default function App() {
 
     return () => {
       disposed = true;
+      if (librarySyncTimer !== null) window.clearTimeout(librarySyncTimer);
       unlistenSse?.();
       unlistenRevoked?.();
     };
-  }, [accountSession, applyRemotePlayerSnapshot, showToast]);
+  }, [accountSession?.userId, applyRemotePlayerSnapshot, refreshAccountProfile, showToast]);
 
   useEffect(() => {
     if (!accountSession || !currentTrack?.youtubeId) return;
-    if (!isPlaying && yieldedToRemoteRef.current) return;
-    if (isPlaying) {
-      yieldedToRemoteRef.current = false;
-      localClaimPendingRef.current = true;
-    }
+    if (yieldedToRemoteRef.current) return;
     const timer = setTimeout(() => {
-      pushAccountPlayerState(true);
+      pushAccountPlayerState();
     }, 300);
-    return () => {
-      clearTimeout(timer);
-      localClaimPendingRef.current = false;
-    };
+    return () => clearTimeout(timer);
   }, [accountSession, currentTrack?.id, currentTrack?.youtubeId, isPlaying, pushAccountPlayerState]);
 
   useEffect(() => {
     if (!accountSession || !isPlaying || !currentTrack?.youtubeId) return;
     const interval = setInterval(() => {
-      pushAccountPlayerState(false);
+      pushAccountPlayerState();
     }, 15000);
     return () => clearInterval(interval);
   }, [accountSession, isPlaying, currentTrack?.youtubeId, pushAccountPlayerState]);
@@ -2191,9 +2201,16 @@ export default function App() {
         ? library.followed_artists.filter((a) => a.id !== artist.id)
         : [artist, ...library.followed_artists];
       persistLibrary({ ...library, followed_artists: next });
+      if (accountSession) {
+        if (exists) {
+          invoke("account_remove_artist", { artistId: artist.id }).catch(() => {});
+        } else {
+          invoke("account_save_artist", { artist }).catch(() => {});
+        }
+      }
       showToast(exists ? `Berhenti mengikuti ${artist.name}` : `Mengikuti ${artist.name}`);
     },
-    [library, persistLibrary, showToast]
+    [accountSession, library, persistLibrary, showToast]
   );
 
   const toggleSaveAlbum = useCallback(
@@ -2299,15 +2316,6 @@ export default function App() {
     [accountSession, persistLibrary, showToast]
   );
 
-  remoteCmdHandlersRef.current = {
-    togglePlayPause,
-    playNext,
-    playPrevious,
-    seekToMs,
-    handleVolumeUpdate,
-    pushAccountPlayerState,
-  };
-
   useEffect(
     () => () => {
       audioFadeRef.current.cancel();
@@ -2386,17 +2394,35 @@ export default function App() {
         }
       }}
       onEnded={() => {
-        if (repeatMode === "ONE" && audioRef.current) {
-          audioFadeRef.current.cancel();
-          audioRef.current.volume = isMuted ? 0 : volume;
-          audioRef.current.currentTime = 0;
-          audioRef.current.play().catch(() => {});
+        if (repeatMode === "ONE") {
+          loadAndPlayQueueIndex(queue, queueIndex, 0, true);
         } else {
           playNext();
         }
       }}
       onPlay={() => setIsPlaying(true)}
       onPause={() => { waitingForRadioRef.current = false; setIsPlaying(false); }}
+      onError={(e) => {
+        if (!e.currentTarget.src || !currentTrack) return;
+        const retryState = playbackRetryRef.current;
+        if (!retryState || retryState.trackId !== currentTrack.id || retryState.count < 1) {
+          playbackRetryRef.current = { trackId: currentTrack.id, count: 1 };
+          invalidatePrefetchCache(currentTrack.id);
+          const resumeMs = Number.isFinite(e.currentTarget.currentTime)
+            ? e.currentTarget.currentTime * 1000
+            : 0;
+          loadAndPlayQueueIndexRef.current(
+            queueRef.current,
+            queueIndexRef.current,
+            resumeMs,
+            true,
+            true
+          );
+          return;
+        }
+        setIsPlaying(false);
+        showToast(`Gagal memutar: ${currentTrack.title}`);
+      }}
     />
   );
 
@@ -2560,7 +2586,6 @@ export default function App() {
                 onRefresh={() => refreshAccountDevicesAndPlayer()}
                 onTransfer={handleAccountTransferDevice}
                 onResumeHere={handleAccountResumeHere}
-                onSendCommand={handleAccountSendCommand}
                 onOpenAccount={() => selectTab("profile")}
                 onClose={() => setDevicePopoverAnchor(null)}
               />
@@ -2787,7 +2812,6 @@ export default function App() {
               onAccountRefreshDevices={refreshAccountDevicesAndPlayer}
               onAccountResumeHere={handleAccountResumeHere}
               onAccountTransferDevice={handleAccountTransferDevice}
-              onAccountSendCommand={handleAccountSendCommand}
               onAccountRenameDevice={handleAccountRenameDevice}
               onAccountRevokeDevice={handleAccountRevokeDevice}
               onAccountChangePassword={handleAccountChangePassword}
@@ -2895,9 +2919,11 @@ export default function App() {
               </div>
               <div
                 className="bottom-player-artist"
-                onClick={() => openTrackArtist(currentTrack)}
+                onClick={() => isRemoteDeviceActive ? setDevicePopoverAnchor("bottom") : openTrackArtist(currentTrack)}
               >
-                {currentTrack.artist}
+                {isRemoteDeviceActive
+                  ? `Diputar di ${accountDevices.find((d) => d.id === accountPlayer?.deviceId)?.name || "perangkat lain"}`
+                  : currentTrack.artist}
               </div>
             </div>
             <button
@@ -3045,7 +3071,6 @@ export default function App() {
                   onRefresh={() => refreshAccountDevicesAndPlayer()}
                   onTransfer={handleAccountTransferDevice}
                   onResumeHere={handleAccountResumeHere}
-                  onSendCommand={handleAccountSendCommand}
                   onOpenAccount={() => selectTab("profile")}
                   onClose={() => setDevicePopoverAnchor(null)}
                 />

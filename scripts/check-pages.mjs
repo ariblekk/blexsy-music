@@ -141,12 +141,26 @@ assert.equal(action, "transfer:dev-phone");
 const mergeAccountLibrary = load("../src/lib/account-sync.ts", "mergeAccountLibrary");
 const computeSyncedPositionMs = load("../src/lib/account-sync.ts", "computeSyncedPositionMs");
 const merged = mergeAccountLibrary(
-  { ...library, playlists: [{ id: "pl-local", name: "Local", tracks: [] }, { id: "cloud-1", name: "Old", tracks: [] }] },
-  { playlists: [{ id: "cloud-1", name: "Cloud", tracks: [track] }], history: [{ ...track, id: "h1", title: "Cloud Hist" }] }
+  {
+    ...library,
+    playlists: [{ id: "pl-local", name: "Local", tracks: [] }, { id: "cloud-1", name: "Old", tracks: [] }],
+    followed_artists: [
+      { id: "local-art", name: "Local Art" },
+      { id: "1uNFoZAHBGtllmzznpCI3s", name: "Unfollowed Cloud Artist" },
+    ],
+  },
+  {
+    playlists: [{ id: "cloud-1", name: "Cloud", tracks: [track] }],
+    history: [{ ...track, id: "h1", title: "Cloud Hist" }],
+    followedArtists: [{ id: "06HL4z0CvFAxyc27GXpf02", name: "Taylor Swift" }],
+  }
 );
 assert.equal(merged.playlists.length, 2);
 assert.equal(merged.playlists[0].name, "Cloud");
 assert.equal(merged.recent[0].id, "h1");
+assert.equal(merged.followed_artists.length, 2);
+assert.equal(merged.followed_artists[0].id, "06HL4z0CvFAxyc27GXpf02");
+assert.equal(merged.followed_artists[1].id, "local-art");
 assert.equal(
   computeSyncedPositionMs({ revision: 1, updatedAt: 100, serverTime: 105, conflict: false, state: { track: { ...track, durationMs: 30000 }, youtubeId: "dQw4w9WgXcQ", positionMs: 10000, playing: true, queue: [] } }),
   15000
@@ -305,6 +319,9 @@ assert.equal(action, "C:\\Music\\Blexsy\\Artist - Song.m4a");
 find(dlPage, (node) => node.props?.["aria-label"] === "Hapus unduhan Song").props.onClick({ stopPropagation() {} });
 assert.equal(action, "delete:song");
 
+const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+assert(app.includes("await ensurePlaybackOwnership();"), "Desktop audio must validate ownership before starting");
+assert(!app.includes("forceClaim"), "Player state updates must not claim ownership");
 const decideRemotePlaybackAction = load("../src/lib/account-sync.ts", "decideRemotePlaybackAction");
 const baseSnap = {
   deviceId: "dev-pc",
@@ -339,11 +356,15 @@ assert.equal(
     myDeviceId: "dev-pc",
     isLocallyPlaying: true,
     prevSnapshot: baseSnap,
-    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 3 },
+    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 3, state: { ...baseSnap.state, playing: false } },
     lastPushedRevision: 3,
   }),
-  "none"
+  "pause_yield"
 );
+assert.equal(decideRemotePlaybackAction({
+  myDeviceId: "dev-pc", isLocallyPlaying: true, prevSnapshot: baseSnap,
+  nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 2 }, lastPushedRevision: 3,
+}), "none", "Stale events must not interrupt newer ownership");
 
 const reorderQueueWithIndex = load("../src/lib/queue-reorder.ts", "reorderQueueWithIndex");
 assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 1, 1, 3)), JSON.stringify({ items: ["a", "c", "d", "b"], activeIndex: 3 }));

@@ -17,9 +17,19 @@ const NEXT_API_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPri
 
 pub(crate) const USER_AGENT_VISIONOS: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const USER_AGENT_IOS: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const USER_AGENT_ANDROID_VR: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const USER_AGENT_WEB: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 const FALLBACK_VISITOR_DATA: &str = "CgtWV3I3ekdTX2RGZyiAh5DXBjIKCgJJRBIEGgAgG2KqAgqnAkN0b0JD";
+
+#[derive(Clone)]
+pub struct CachedStreamEntry {
+    pub url: String,
+    pub user_agent: String,
+}
 
 #[derive(Clone)]
 pub struct InnerTubeClient {
@@ -27,7 +37,7 @@ pub struct InnerTubeClient {
     pub visitor_data: Arc<RwLock<Option<String>>>,
     pub video_id_cache: Arc<RwLock<HashMap<String, String>>>,
     pub atv_video_ids: Arc<RwLock<HashSet<String>>>,
-    pub stream_url_map: Arc<RwLock<HashMap<String, String>>>,
+    pub stream_url_map: Arc<RwLock<HashMap<String, CachedStreamEntry>>>,
     pub proxy_port: Arc<RwLock<u16>>,
 }
 
@@ -59,11 +69,11 @@ impl InnerTubeClient {
         };
         *self.proxy_port.write().await = port;
 
-        let stream_map = self.stream_url_map.clone();
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| Client::new());
+        let innertube_for_proxy = self.clone();
 
         tokio::spawn(async move {
             loop {
@@ -71,7 +81,7 @@ impl InnerTubeClient {
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
-                let map_clone = stream_map.clone();
+                let innertube = innertube_for_proxy.clone();
                 let http_clone = client.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
@@ -111,12 +121,27 @@ impl InnerTubeClient {
                         })
                         .unwrap_or_default();
 
-                    let target_url = {
-                        let guard = map_clone.read().await;
+                    if video_id.is_empty() {
+                        let resp = "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let mut entry = {
+                        let guard = innertube.stream_url_map.read().await;
                         guard.get(&video_id).cloned()
                     };
 
-                    let Some(url) = target_url else {
+                    if entry.is_none() {
+                        if let Some((fresh_url, ua, _, _)) = innertube.resolve_direct_stream(&video_id).await {
+                            entry = Some(CachedStreamEntry {
+                                url: fresh_url,
+                                user_agent: ua,
+                            });
+                        }
+                    }
+
+                    let Some(current_entry) = entry else {
                         let resp = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n";
                         let _ = socket.write_all(resp.as_bytes()).await;
                         return;
@@ -132,14 +157,17 @@ impl InnerTubeClient {
                         }
                     }
 
-                    let mut req_builder = http_clone
-                        .get(&url)
-                        .header("User-Agent", USER_AGENT_VISIONOS);
-                    if let Some(ref r) = range_header {
-                        req_builder = req_builder.header("Range", r);
-                    }
+                    let send_upstream = |target: &CachedStreamEntry| {
+                        let mut req_builder = http_clone
+                            .get(&target.url)
+                            .header("User-Agent", &target.user_agent);
+                        if let Some(ref r) = range_header {
+                            req_builder = req_builder.header("Range", r);
+                        }
+                        req_builder.send()
+                    };
 
-                    let upstream = match req_builder.send().await {
+                    let mut upstream = match send_upstream(&current_entry).await {
                         Ok(r) => r,
                         Err(_) => {
                             let resp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n";
@@ -148,7 +176,30 @@ impl InnerTubeClient {
                         }
                     };
 
+                    // If the signed CDN URL expired or was rejected (403/404/410/etc.), re-resolve once and retry.
+                    if !upstream.status().is_success() {
+                        if let Some((fresh_url, ua, _, _)) = innertube.resolve_direct_stream(&video_id).await {
+                            let refreshed = CachedStreamEntry {
+                                url: fresh_url,
+                                user_agent: ua,
+                            };
+                            if let Ok(r2) = send_upstream(&refreshed).await {
+                                upstream = r2;
+                            }
+                        }
+                    }
+
                     let status = upstream.status();
+                    if !status.is_success() {
+                        let code = status.as_u16();
+                        let reason = status.canonical_reason().unwrap_or("Bad Gateway");
+                        let resp = format!(
+                            "HTTP/1.1 {code} {reason}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
                     let status_line = if status.as_u16() == 206 {
                         "HTTP/1.1 206 Partial Content"
                     } else {
@@ -173,7 +224,7 @@ impl InnerTubeClient {
                         .map(|s| s.to_string());
 
                     let mut header_str = format!(
-                        "{status_line}\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Type: {content_type}\r\n"
+                        "{status_line}\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nContent-Type: {content_type}\r\n"
                     );
                     if let Some(cl) = content_length {
                         header_str.push_str(&format!("Content-Length: {cl}\r\n"));
@@ -231,58 +282,173 @@ impl InnerTubeClient {
         FALLBACK_VISITOR_DATA.to_string()
     }
 
-    pub async fn resolve_stream_url(&self, video_id: &str) -> Option<String> {
+    async fn resolve_direct_stream(
+        &self,
+        video_id: &str,
+    ) -> Option<(String, String, String, Option<u64>)> {
         let visitor = self.get_visitor_data().await;
-        let body = json!({
-            "context": {
-                "client": {
+        let clients = [
+            (
+                USER_AGENT_VISIONOS,
+                json!({
                     "clientName": "VISIONOS",
                     "clientVersion": "0.1",
                     "osName": "visionOS",
                     "osVersion": "1.3.21O771",
                     "deviceMake": "Apple",
                     "deviceModel": "RealityDevice14,1",
-                    "gl": "US",
+                    "gl": "ID",
                     "hl": "en",
                     "visitorData": visitor
-                }
-            },
-            "videoId": video_id
-        });
+                }),
+            ),
+            (
+                USER_AGENT_IOS,
+                json!({
+                    "clientName": "IOS",
+                    "clientVersion": "20.10.4",
+                    "osName": "iOS",
+                    "osVersion": "18.3.2.22D82",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "gl": "ID",
+                    "hl": "en",
+                    "visitorData": visitor
+                }),
+            ),
+            (
+                USER_AGENT_ANDROID_VR,
+                json!({
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.60.19",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "gl": "ID",
+                    "hl": "en",
+                    "visitorData": visitor
+                }),
+            ),
+        ];
 
-        let resp = self
-            .http
-            .post(PLAYER_API_URL)
-            .header("User-Agent", USER_AGENT_VISIONOS)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .ok()?;
+        for (user_agent, client_ctx) in clients {
+            let body = json!({
+                "context": {
+                    "client": client_ctx
+                },
+                "videoId": video_id
+            });
 
-        let root: Value = resp.json().await.ok()?;
-        let status = root
-            .get("playabilityStatus")
-            .and_then(|p| p.get("status"))
-            .and_then(|s| s.as_str())?;
-        if status != "OK" {
-            return None;
+            let Ok(resp) = self
+                .http
+                .post(PLAYER_API_URL)
+                .header("User-Agent", user_agent)
+                .header("Content-Type", "application/json")
+                .json(&body)
+                .send()
+                .await
+            else {
+                continue;
+            };
+
+            let Ok(root) = resp.json::<Value>().await else {
+                continue;
+            };
+
+            let status = root
+                .get("playabilityStatus")
+                .and_then(|p| p.get("status"))
+                .and_then(|s| s.as_str());
+            if status != Some("OK") {
+                continue;
+            }
+
+            let Some(formats) = root
+                .get("streamingData")
+                .and_then(|s| s.get("adaptiveFormats"))
+                .and_then(|a| a.as_array())
+            else {
+                continue;
+            };
+
+            let Some(chosen) = select_best_audio_format(formats) else {
+                continue;
+            };
+
+            let Some(direct_url) = chosen.get("url").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            let direct_url = direct_url.to_string();
+
+            self.stream_url_map.write().await.insert(
+                video_id.to_string(),
+                CachedStreamEntry {
+                    url: direct_url.clone(),
+                    user_agent: user_agent.to_string(),
+                },
+            );
+
+            let content_length = chosen.get("contentLength").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            });
+            let mime = chosen.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+            let ext = if mime.contains("mp4") || mime.contains("m4a") {
+                "m4a"
+            } else if mime.contains("webm") {
+                "webm"
+            } else if mime.contains("ogg") || mime.contains("opus") {
+                "opus"
+            } else {
+                "m4a"
+            };
+
+            return Some((
+                direct_url,
+                user_agent.to_string(),
+                ext.to_string(),
+                content_length,
+            ));
         }
 
-        let formats = root
-            .get("streamingData")
-            .and_then(|s| s.get("adaptiveFormats"))
-            .and_then(|a| a.as_array())?;
+        None
+    }
 
-        let chosen = select_best_audio_format(formats)?;
+    async fn resolve_video_id(&self, track: &Track) -> Option<String> {
+        let direct_yt = track.youtube_id.as_ref().and_then(|id| {
+            if id.len() == 11 {
+                Some(id.clone())
+            } else {
+                None
+            }
+        });
 
-        let direct_url = chosen.get("url").and_then(|u| u.as_str())?.to_string();
-        self.stream_url_map
-            .write()
-            .await
-            .insert(video_id.to_string(), direct_url.clone());
+        if let Some(yt_id) = direct_yt {
+            let is_atv = self.atv_video_ids.read().await.contains(&yt_id);
+            if is_atv {
+                Some(yt_id)
+            } else {
+                Some(self.find_best_video_id(track).await.unwrap_or(yt_id))
+            }
+        } else {
+            self.find_best_video_id(track).await
+        }
+    }
 
-        let port = *self.proxy_port.read().await;
+    pub async fn resolve_stream_url(&self, video_id: &str) -> Option<String> {
+        let (direct_url, _, _, _) = self.resolve_direct_stream(video_id).await?;
+
+        let mut port = *self.proxy_port.read().await;
+        if port == 0 {
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                port = *self.proxy_port.read().await;
+                if port > 0 {
+                    break;
+                }
+            }
+        }
         if port > 0 {
             Some(format!("http://127.0.0.1:{port}/stream?id={video_id}"))
         } else {
@@ -291,25 +457,7 @@ impl InnerTubeClient {
     }
 
     pub async fn resolve_track_stream(&self, track: &Track) -> Option<(String, String)> {
-        let direct_yt = track.youtube_id.as_ref().and_then(|id| {
-            if id.len() == 11 {
-                Some(id.clone())
-            } else {
-                None
-            }
-        });
-
-        let video_id = if let Some(yt_id) = direct_yt {
-            let is_atv = self.atv_video_ids.read().await.contains(&yt_id);
-            if is_atv {
-                yt_id
-            } else {
-                self.find_best_video_id(track).await.unwrap_or(yt_id)
-            }
-        } else {
-            self.find_best_video_id(track).await?
-        };
-
+        let video_id = self.resolve_video_id(track).await?;
         let url = self.resolve_stream_url(&video_id).await?;
         Some((url, video_id))
     }
@@ -318,86 +466,9 @@ impl InnerTubeClient {
         &self,
         track: &Track,
     ) -> Option<(String, String, String, Option<u64>)> {
-        let direct_yt = track.youtube_id.as_ref().and_then(|id| {
-            if id.len() == 11 {
-                Some(id.clone())
-            } else {
-                None
-            }
-        });
-
-        let video_id = if let Some(yt_id) = direct_yt {
-            let is_atv = self.atv_video_ids.read().await.contains(&yt_id);
-            if is_atv {
-                yt_id
-            } else {
-                self.find_best_video_id(track).await.unwrap_or(yt_id)
-            }
-        } else {
-            self.find_best_video_id(track).await?
-        };
-
-        let visitor = self.get_visitor_data().await;
-        let body = json!({
-            "context": {
-                "client": {
-                    "clientName": "VISIONOS",
-                    "clientVersion": "0.1",
-                    "osName": "visionOS",
-                    "osVersion": "1.3.21O771",
-                    "deviceMake": "Apple",
-                    "deviceModel": "RealityDevice14,1",
-                    "gl": "US",
-                    "hl": "en",
-                    "visitorData": visitor
-                }
-            },
-            "videoId": video_id
-        });
-
-        let resp = self
-            .http
-            .post(PLAYER_API_URL)
-            .header("User-Agent", USER_AGENT_VISIONOS)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .ok()?;
-
-        let root: Value = resp.json().await.ok()?;
-        if root
-            .get("playabilityStatus")
-            .and_then(|p| p.get("status"))
-            .and_then(|s| s.as_str())
-            != Some("OK")
-        {
-            return None;
-        }
-
-        let formats = root
-            .get("streamingData")
-            .and_then(|s| s.get("adaptiveFormats"))
-            .and_then(|a| a.as_array())?;
-
-        let chosen = select_best_audio_format(formats)?;
-
-        let direct_url = chosen.get("url").and_then(|u| u.as_str())?.to_string();
-        let content_length = chosen.get("contentLength").and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        });
-        let mime = chosen.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-        let ext = if mime.contains("mp4") || mime.contains("m4a") {
-            "m4a"
-        } else if mime.contains("webm") {
-            "webm"
-        } else if mime.contains("ogg") || mime.contains("opus") {
-            "opus"
-        } else {
-            "m4a"
-        };
-        Some((direct_url, video_id, ext.to_string(), content_length))
+        let video_id = self.resolve_video_id(track).await?;
+        let (direct_url, _, ext, content_length) = self.resolve_direct_stream(&video_id).await?;
+        Some((direct_url, video_id, ext, content_length))
     }
 
     async fn find_best_video_id(&self, track: &Track) -> Option<String> {

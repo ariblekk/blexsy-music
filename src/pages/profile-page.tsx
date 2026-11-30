@@ -64,7 +64,6 @@ interface ProfilePageProps {
   onAccountRefreshDevices?: () => Promise<void>;
   onAccountResumeHere?: () => Promise<void>;
   onAccountTransferDevice?: (deviceId: string) => Promise<void>;
-  onAccountSendCommand?: (commandType: string, value?: unknown) => Promise<void>;
   onAccountRenameDevice?: (deviceId: string, name: string) => Promise<void>;
   onAccountRevokeDevice?: (deviceId: string) => Promise<void>;
   onAccountChangePassword?: (

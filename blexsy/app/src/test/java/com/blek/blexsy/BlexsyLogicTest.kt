@@ -26,6 +26,17 @@ import kotlin.test.assertTrue
 
 class BlexsyLogicTest {
     @Test
+    fun deviceIconsPreferPlatformAndFallbackToLegacyNames() {
+        val desktop = com.blek.blexsy.data.BlexsyAccountDevice("id", "Desktop", 0L, true)
+        assertFalse(desktop.isMobile)
+        assertTrue(desktop.copy(platform = "Blexsy/1.0 (Android)").isMobile)
+        assertTrue(desktop.copy(name = "Samsung Galaxy S24").isMobile)
+        assertTrue(desktop.copy(name = "Blexsy Android").isMobile)
+        assertFalse(desktop.copy(name = "Galaxy", platform = "Windows").isMobile)
+        assertFalse(desktop.copy(name = "My device").isMobile)
+    }
+
+    @Test
     fun radioDedupesBatchVideoAliasesAndSeenTracks() {
         val existing = Track(id = "catalog", title = "Song", artist = "Artist", youtubeId = "abcdefghijk")
         val alias = existing.copy(id = "alias")
@@ -1137,13 +1148,20 @@ class BlexsyLogicTest {
             )
         )
         assertEquals(
-            com.blek.blexsy.data.RemotePlaybackAction.NONE,
+            com.blek.blexsy.data.RemotePlaybackAction.PAUSE_YIELD,
             com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
                 myDeviceId = "dev-phone",
                 isLocallyPlaying = true,
                 prevSnapshot = parsedSnap,
-                nextSnapshot = parsedSnap,
+                nextSnapshot = parsedSnap.copy(state = parsedSnap.state!!.copy(playing = false)),
                 lastPushedRevision = 4L
+            )
+        )
+        assertEquals(
+            com.blek.blexsy.data.RemotePlaybackAction.NONE,
+            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
+                myDeviceId = "dev-phone", isLocallyPlaying = true,
+                prevSnapshot = parsedSnap, nextSnapshot = parsedSnap.copy(revision = 3L), lastPushedRevision = 4L
             )
         )
 
@@ -1244,20 +1262,6 @@ class BlexsyLogicTest {
         assertEquals(15, parsedStats.topTracks[0].playCount)
         assertEquals("Rick Astley", parsedStats.topArtists[0].name)
 
-        val cmdsJson = Json.parseToJsonElement(
-            """
-            [
-              { "id": "c1", "command": { "type": "seek", "value": 45000 }, "revision": 7, "created_at": 1700000200 },
-              { "id": "c2", "command": { "type": "repeat", "value": "track" }, "revision": 8, "created_at": 1700000201 }
-            ]
-            """.trimIndent()
-        ).jsonArray
-        val cmds = rules.parseRemoteCommands(cmdsJson)
-        assertEquals(2, cmds.size)
-        assertEquals("seek", cmds[0].commandType)
-        assertEquals(45000L, cmds[0].value?.jsonPrimitive?.content?.toLong())
-        assertEquals("track", cmds[1].value?.jsonPrimitive?.content)
-
         // Extended player snapshot (volume / shuffle / repeat)
         val extPlayer = Json.parseToJsonElement(
             """
@@ -1296,16 +1300,41 @@ class BlexsyLogicTest {
         repo.reorderPlaylistTracks(pl.id, 0, 1)
         assertEquals(listOf("4cOdK2wGLETKBW3PvgPWqT", "dQw4w9WgXcQ"), repo.playlists.value.first { it.id == pl.id }.tracks.map { it.id })
 
+        val validArtist = com.blek.blexsy.model.ArtistSummary(
+            id = "06HL4z0CvFAxyc27GXpf02",
+            name = "Taylor Swift",
+            image = "https://i.scdn.co/image/ts"
+        )
+        val artistSnap = rules.artistToSnapshotJson(validArtist)
+        assertNotNull(artistSnap)
+        val artistRt = rules.snapshotJsonToArtist(artistSnap!!)
+        assertEquals(validArtist.id, artistRt?.id)
+        assertEquals("Taylor Swift", artistRt?.name)
+        assertEquals("https://i.scdn.co/image/ts", artistRt?.image)
+        assertNull(rules.artistToSnapshotJson(validArtist.copy(id = "bad-id")))
+
         repo.mergeBlexsyAccountSync(
             cloudPlaylists = emptyList(),
             cloudHistory = emptyList(),
             cloudFavorites = listOf(ytTrack),
             cloudAlbums = listOf(validAlbum),
+            cloudArtists = listOf(validArtist),
             cloudStats = parsedStats
         )
         assertEquals(listOf("dQw4w9WgXcQ"), repo.favorites.value.map { it.id })
         assertEquals(listOf(validAlbum.id), repo.savedAlbums.value.map { it.id })
+        assertEquals(listOf(validArtist.id), repo.followedArtists.value.map { it.id })
         assertEquals(15, repo.playCounts.value["dQw4w9WgXcQ"])
+
+        // Unfollow on another device removes cloud Spotify artist while preserving local-only non-Spotify artist
+        val localOnlyArtist = com.blek.blexsy.model.ArtistSummary(id = "UC1234567890", name = "Local Channel")
+        repo.toggleFollowArtist(localOnlyArtist)
+        repo.mergeBlexsyAccountSync(
+            cloudPlaylists = emptyList(),
+            cloudHistory = emptyList(),
+            cloudArtists = emptyList()
+        )
+        assertEquals(listOf("UC1234567890"), repo.followedArtists.value.map { it.id })
     }
 
     @Test
@@ -1343,24 +1372,6 @@ class BlexsyLogicTest {
         assertTrue(info.downloadUrl.endsWith(".apk"))
         assertEquals("https://github.com/ariblekk/blexsy-music/releases/tag/v1.0.7", info.releaseUrl)
         assertNull(checker.validateGithubReleaseUrl("https://evil.example/blexsy.apk"))
-    }
-
-    @Test
-    fun `remote command payload uses top-level type and value for spotifree-rs`() {
-        val pauseBody = com.blek.blexsy.data.BlexsyAccountRules.buildPlayerCommandBody(7L, "pause")
-        assertEquals("7", pauseBody["revision"]?.jsonPrimitive?.content)
-        assertEquals("pause", pauseBody["type"]?.jsonPrimitive?.content)
-        assertNull(pauseBody["command"])
-        assertNull(pauseBody["value"])
-
-        val seekBody = com.blek.blexsy.data.BlexsyAccountRules.buildPlayerCommandBody(
-            revision = 8L,
-            commandType = "seek",
-            value = kotlinx.serialization.json.JsonPrimitive(12_000L)
-        )
-        assertEquals("seek", seekBody["type"]?.jsonPrimitive?.content)
-        assertEquals("12000", seekBody["value"]?.jsonPrimitive?.content)
-        assertNull(seekBody["command"])
     }
 
 }

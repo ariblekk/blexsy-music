@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -26,8 +27,12 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -36,6 +41,8 @@ import com.blek.blexsy.BuildConfig
 import com.blek.blexsy.data.AppUpdateChecker
 import com.blek.blexsy.data.AppUpdateInfo
 import com.blek.blexsy.data.AudioCacheManager
+import com.blek.blexsy.data.ChangelogParser
+import com.blek.blexsy.data.ChangelogRelease
 import com.blek.blexsy.data.ContributorsService
 import com.blek.blexsy.eq.BlexsyEqualizer
 import com.blek.blexsy.player.BlexsyAudioPlayer
@@ -98,6 +105,7 @@ fun SettingsScreen(
     var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showChangelogDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -390,6 +398,17 @@ fun SettingsScreen(
                                 isCheckingUpdate = false
                             }
                         }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 16.dp),
+                        color = Color.White.copy(alpha = 0.08f),
+                        thickness = 0.5.dp
+                    )
+                    SettingsActionRow(
+                        title = "Catatan Perubahan (Changelog)",
+                        subtitle = "Lihat riwayat pembaruan versi Blexsy",
+                        icon = IcHistory,
+                        onClick = { showChangelogDialog = true }
                     )
                 }
             }
@@ -1133,6 +1152,164 @@ fun SettingsScreen(
             info = updateInfo!!,
             onDismiss = { showUpdateDialog = false }
         )
+    }
+
+    if (showChangelogDialog) {
+        ChangelogDialog(
+            onDismiss = { showChangelogDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun ChangelogDialog(
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val releases = remember(context) { ChangelogParser.loadFromAssets(context) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BlexsyColors.SurfaceContainerHigh,
+        shape = RoundedCornerShape(16.dp),
+        title = {
+            Text(
+                text = "Catatan Perubahan",
+                style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
+                color = BlexsyColors.TextPrimary
+            )
+        },
+        text = {
+            if (releases.isEmpty()) {
+                Text(
+                    text = "Catatan perubahan belum tersedia.",
+                    style = BlexsyTypography.Body,
+                    color = BlexsyColors.TextSecondary
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(releases, key = { it.version }) { release ->
+                        val isLatest = release == releases.firstOrNull()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(BlexsyColors.SurfaceContainer)
+                                .border(
+                                    1.dp,
+                                    BlexsyColors.Border,
+                                    RoundedCornerShape(12.dp)
+                                )
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "v${release.version}",
+                                        style = BlexsyTypography.Subtitle.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = BlexsyColors.TextPrimary
+                                    )
+                                    if (isLatest) {
+                                        Text(
+                                            text = "Terbaru",
+                                            style = BlexsyTypography.Caption.copy(
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            color = BlexsyColors.Primary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(BlexsyColors.Primary.copy(alpha = 0.16f))
+                                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                if (release.date.isNotBlank()) {
+                                    Text(
+                                        text = release.date,
+                                        style = BlexsyTypography.Caption.copy(fontSize = 11.sp),
+                                        color = BlexsyColors.TextSecondary
+                                    )
+                                }
+                            }
+
+                            release.sections.forEach { section ->
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = section.title.uppercase(),
+                                        style = BlexsyTypography.Caption.copy(
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = BlexsyColors.Primary
+                                    )
+                                    section.items.forEach { item ->
+                                        Text(
+                                            text = formatChangelogInline(item),
+                                            style = BlexsyTypography.Body.copy(
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 18.sp
+                                            ),
+                                            color = BlexsyColors.TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup", color = BlexsyColors.Primary, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+private val changelogTokenRegex = Regex("""\*\*([^*]+)\*\*|`([^`]+)`""")
+
+private fun formatChangelogInline(raw: String) = buildAnnotatedString {
+    append("• ")
+    var lastIndex = 0
+    for (match in changelogTokenRegex.findAll(raw)) {
+        if (match.range.first > lastIndex) {
+            append(raw.substring(lastIndex, match.range.first))
+        }
+        val boldText = match.groups[1]?.value
+        val codeText = match.groups[2]?.value
+        when {
+            boldText != null -> withStyle(
+                SpanStyle(fontWeight = FontWeight.SemiBold, color = BlexsyColors.TextPrimary)
+            ) {
+                append(boldText)
+            }
+            codeText != null -> withStyle(
+                SpanStyle(fontFamily = FontFamily.Monospace, color = BlexsyColors.TextPrimary)
+            ) {
+                append(codeText)
+            }
+        }
+        lastIndex = match.range.last + 1
+    }
+    if (lastIndex < raw.length) {
+        append(raw.substring(lastIndex))
     }
 }
 

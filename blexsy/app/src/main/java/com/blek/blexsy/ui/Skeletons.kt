@@ -303,35 +303,6 @@ fun BrowseSkeleton() {
     }
 }
 
-/** Full-page loading state for the Library tab (the masthead stays visible). */
-@Composable
-fun LibrarySkeleton(
-    topPadding: Dp,
-    bottomPadding: Dp
-) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().loadingSemantics(),
-        contentPadding = PaddingValues(top = topPadding, bottom = bottomPadding)
-    ) {
-        item {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                SkeletonMediaRow(coverSize = 52.dp)
-                SkeletonMediaRow(coverSize = 52.dp)
-
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                    SkeletonLine(modifier = Modifier.width(58.dp), height = 9.dp)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    SkeletonLine(modifier = Modifier.width(118.dp), height = 20.dp)
-                }
-
-                repeat(7) {
-                    SkeletonMediaRow(coverSize = 52.dp)
-                }
-            }
-        }
-    }
-}
-
 /** Loading state for the profile tab content below the fixed header. */
 @Composable
 fun ProfileListSkeleton() {

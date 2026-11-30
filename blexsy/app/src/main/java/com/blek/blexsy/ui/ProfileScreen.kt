@@ -1,13 +1,14 @@
 package com.blek.blexsy.ui
 
-import androidx.compose.foundation.ExperimentalFoundationApi
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -18,30 +19,31 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import androidx.compose.ui.layout.ContentScale
+import com.blek.blexsy.R
 import com.blek.blexsy.data.BlexsyAccountManager
-import com.blek.blexsy.data.BlexsyAccountPlayerSnapshot
 import com.blek.blexsy.data.BlexsyAccountRules
+import com.blek.blexsy.data.BlexsyAccountSession
 import com.blek.blexsy.data.LibraryRepository
 import com.blek.blexsy.model.Playlist
 import com.blek.blexsy.model.Track
 import com.blek.blexsy.player.BlexsyAudioPlayer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import com.blek.blexsy.R
-import androidx.compose.ui.res.stringResource
+import kotlinx.coroutines.withContext
 
 @OptIn(
     ExperimentalMaterial3Api::class,
-    ExperimentalMaterial3ExpressiveApi::class,
-    ExperimentalFoundationApi::class
+    ExperimentalMaterial3ExpressiveApi::class
 )
 @Composable
 fun ProfileScreen(
@@ -53,10 +55,9 @@ fun ProfileScreen(
     onBack: () -> Unit = {},
     onLogout: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
-    onOpenBlexsyAccount: (() -> Unit)? = null,
-    onResumeRemotePlayback: ((BlexsyAccountPlayerSnapshot) -> Unit)? = null,
-    onOpenPlaylist: ((Playlist) -> Unit)? = null,
-    onTrackOptions: ((Track, List<Track>) -> Unit)? = null,
+    onOpenHistory: (() -> Unit)? = null,
+    onOpenAuth: (() -> Unit)? = null,
+    onSessionChanged: ((BlexsyAccountSession?) -> Unit)? = null,
     onOpenArtist: ((String) -> Unit)? = null,
     embedded: Boolean = false,
     embeddedTopPadding: Dp = 0.dp,
@@ -65,24 +66,20 @@ fun ProfileScreen(
     bottomNav: (@Composable () -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
-    val activeTrack by player.currentTrack.collectAsState()
     val blexsySession by BlexsyAccountManager.session.collectAsState()
-    val blexsyDevices by BlexsyAccountManager.devices.collectAsState()
     val blexsyStats by BlexsyAccountManager.stats.collectAsState()
-    val blexsyRemotePlayer by BlexsyAccountManager.remotePlayer.collectAsState()
-    val isBlexsySyncing by BlexsyAccountManager.isSyncing.collectAsState()
     val isGuest = blexsySession == null
     var isPullRefreshing by remember { mutableStateOf(false) }
 
-    val todayLabel = stringResource(R.string.history_date_today)
-    val yesterdayLabel = stringResource(R.string.history_date_yesterday)
-    val recentLabel = stringResource(R.string.history_date_recent)
     var isLoading by remember { mutableStateOf(true) }
 
     var recentTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
     var favoriteTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
     var userPlaylists by remember { mutableStateOf<List<Playlist>>(emptyList()) }
     var showMoreSheet by remember { mutableStateOf(false) }
+    var showEditProfileSheet by remember { mutableStateOf(false) }
+    var showChangePasswordSheet by remember { mutableStateOf(false) }
+    var showDeleteAccountSheet by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
 
     // Mirror the local-first library so a like or a new playlist shows up here instantly,
@@ -118,6 +115,10 @@ fun ProfileScreen(
             // Likes, playlists, and recent spins come from the local-first repository above; this only
             // kicks off the background reconciliation with the server.
             library?.refresh()
+            if (BlexsyAccountManager.session.value != null) {
+                BlexsyAccountManager.refreshMe()
+                BlexsyAccountManager.refreshStats()
+            }
         } finally {
             isLoading = false
         }
@@ -133,9 +134,9 @@ fun ProfileScreen(
                     onBack = onBack,
                     trailing = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (isGuest && onOpenBlexsyAccount != null) {
+                            if (isGuest && onOpenAuth != null) {
                                 FilledTonalIconButton(
-                                    onClick = onOpenBlexsyAccount,
+                                    onClick = onOpenAuth,
                                     shape = CircleShape,
                                     modifier = Modifier.size(40.dp)
                                 ) {
@@ -184,8 +185,12 @@ fun ProfileScreen(
                     isPullRefreshing = true
                     try {
                         library?.refresh()
-                        if (blexsySession != null && library != null) {
-                            BlexsyAccountManager.syncLibrary(library)
+                        if (blexsySession != null) {
+                            BlexsyAccountManager.refreshMe()
+                            BlexsyAccountManager.refreshStats()
+                            if (library != null) {
+                                BlexsyAccountManager.syncLibrary(library)
+                            }
                         }
                     } finally {
                         isPullRefreshing = false
@@ -281,6 +286,25 @@ fun ProfileScreen(
                                     )
                                 }
                             }
+
+                            if (blexsySession != null) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                FilledTonalIconButton(
+                                    onClick = { showEditProfileSheet = true },
+                                    shape = CircleShape,
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                        containerColor = BlexsyColors.SurfaceContainerHigh,
+                                        contentColor = BlexsyColors.TextPrimary
+                                    ),
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = IcPencilSimple,
+                                        contentDescription = "Edit Profil",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -313,7 +337,8 @@ fun ProfileScreen(
                         } else {
                             ProfileStatItem(
                                 count = displaySpins,
-                                label = stringResource(R.string.profile_stat_spins)
+                                label = stringResource(R.string.profile_stat_spins),
+                                onClick = onOpenHistory
                             )
                             Box(
                                 modifier = Modifier
@@ -340,9 +365,8 @@ fun ProfileScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    if (onOpenBlexsyAccount != null) {
-                        val activeCloud = blexsySession
-                        Column(
+                    if (blexsySession == null && onOpenAuth != null) {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 20.dp, vertical = 6.dp)
@@ -350,161 +374,176 @@ fun ProfileScreen(
                                 .background(BlexsyColors.SurfaceContainer)
                                 .border(1.dp, BlexsyColors.Border, RoundedCornerShape(14.dp))
                                 .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            if (activeCloud == null) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Akun Blexsy Cloud",
-                                            style = BlexsyTypography.Body.copy(fontWeight = FontWeight.Bold),
-                                            color = BlexsyColors.TextPrimary
-                                        )
-                                        Text(
-                                            text = "Sinkronkan playlist, riwayat, & lanjutkan putar antar perangkat.",
-                                            style = BlexsyTypography.Caption,
-                                            color = BlexsyColors.TextSecondary
-                                        )
-                                    }
-                                    BlexsyButton(
-                                        text = "Masuk",
-                                        onClick = onOpenBlexsyAccount,
-                                        size = ButtonSize.Sm,
-                                        leadingIcon = IcSignIn
-                                    )
-                                }
-                            } else {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "${activeCloud.displayName} (@${activeCloud.username})",
-                                            style = BlexsyTypography.Body.copy(fontWeight = FontWeight.Bold),
-                                            color = BlexsyColors.TextPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        val onlineCount = blexsyDevices.count { it.online }
-                                        Text(
-                                            text = "${activeCloud.deviceName} • $onlineCount perangkat online",
-                                            style = BlexsyTypography.Caption,
-                                            color = BlexsyColors.TextSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    BlexsyButton(
-                                        text = if (isBlexsySyncing) "Sync..." else "Kelola",
-                                        onClick = onOpenBlexsyAccount,
-                                        variant = ButtonVariant.Secondary,
-                                        size = ButtonSize.Sm
-                                    )
-                                }
-
-                                val remoteSnap = blexsyRemotePlayer
-                                val remoteState = remoteSnap?.state
-                                if (remoteSnap != null && remoteState != null && remoteSnap.deviceId != activeCloud.deviceId && onResumeRemotePlayback != null) {
-                                    val srcDev = blexsyDevices.firstOrNull { it.id == remoteSnap.deviceId }?.name ?: "perangkat lain"
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(BlexsyColors.SurfaceContainerHigh)
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "Diputar di $srcDev",
-                                                style = BlexsyTypography.Caption.copy(fontWeight = FontWeight.Bold),
-                                                color = BlexsyColors.Primary
-                                            )
-                                            Text(
-                                                text = remoteState.track.displayTitle,
-                                                style = BlexsyTypography.Caption,
-                                                color = BlexsyColors.TextPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        BlexsyButton(
-                                            text = "Lanjutkan",
-                                            onClick = { onResumeRemotePlayback(remoteSnap) },
-                                            size = ButtonSize.Sm
-                                        )
-                                    }
-                                }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Akun Blexsy Cloud",
+                                    style = BlexsyTypography.Body.copy(fontWeight = FontWeight.Bold),
+                                    color = BlexsyColors.TextPrimary
+                                )
+                                Text(
+                                    text = "Sinkronkan playlist, riwayat, & lanjutkan putar antar perangkat.",
+                                    style = BlexsyTypography.Caption,
+                                    color = BlexsyColors.TextSecondary
+                                )
                             }
+                            BlexsyButton(
+                                text = "Masuk",
+                                onClick = onOpenAuth,
+                                size = ButtonSize.Sm,
+                                leadingIcon = IcSignIn
+                            )
                         }
                     }
                 }
 
-            // Listening History (Riwayat Diputar)
+            // Global Cross-Device Listening Stats (moved from Account screen)
             if (isLoading) {
                 item {
                     ProfileListSkeleton()
                 }
             } else {
-                if (recentTracks.isEmpty()) {
+                val curStats = blexsyStats
+                if (curStats != null && (curStats.topTracks.isNotEmpty() || curStats.topArtists.isNotEmpty())) {
                     item {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().padding(40.dp),
-                            contentAlignment = Alignment.Center
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 10.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(BlexsyColors.SurfaceContainer)
+                                .border(1.dp, BlexsyColors.Border, RoundedCornerShape(16.dp))
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(IcHistory, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(36.dp))
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text(stringResource(R.string.profile_spins_empty_title), style = BlexsyTypography.SectionTitle)
-                                Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "STATISTIK GLOBAL (${curStats.totalPlays} PUTARAN)",
+                                style = BlexsyTypography.Caption.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.8.sp
+                                ),
+                                color = BlexsyColors.TextSecondary
+                            )
+                            if (curStats.topTracks.isNotEmpty()) {
                                 Text(
-                                    stringResource(R.string.profile_spins_empty_desc),
-                                    style = BlexsyTypography.Caption
+                                    text = "Lagu Teratas",
+                                    style = BlexsyTypography.Caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = BlexsyColors.Primary
                                 )
+                                val topTrackList = curStats.topTracks.map { it.track }
+                                curStats.topTracks.take(5).forEachIndexed { idx, item ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { player.play(item.track, topTrackList) }
+                                            .padding(vertical = 4.dp, horizontal = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}.",
+                                            style = BlexsyTypography.Caption,
+                                            color = BlexsyColors.TextTertiary
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = item.track.displayTitle,
+                                                style = BlexsyTypography.Body,
+                                                color = BlexsyColors.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = item.track.artist,
+                                                style = BlexsyTypography.Caption,
+                                                color = BlexsyColors.TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = "${item.playCount}x",
+                                            style = BlexsyTypography.Caption.copy(fontWeight = FontWeight.Bold),
+                                            color = BlexsyColors.Primary
+                                        )
+                                    }
+                                }
+                            }
+                            if (curStats.topArtists.isNotEmpty()) {
+                                HorizontalDivider(color = BlexsyColors.Border.copy(alpha = 0.4f))
+                                Text(
+                                    text = "Artis Teratas",
+                                    style = BlexsyTypography.Caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = BlexsyColors.Primary
+                                )
+                                curStats.topArtists.take(5).forEachIndexed { idx, art ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = onOpenArtist != null) {
+                                                onOpenArtist?.invoke(art.name)
+                                            }
+                                            .padding(vertical = 4.dp, horizontal = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}.",
+                                            style = BlexsyTypography.Caption,
+                                            color = BlexsyColors.TextTertiary
+                                        )
+                                        Text(
+                                            text = art.name,
+                                            style = BlexsyTypography.Body,
+                                            color = BlexsyColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "${art.playCount}x",
+                                            style = BlexsyTypography.Caption.copy(fontWeight = FontWeight.Bold),
+                                            color = BlexsyColors.Primary
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
-                } else {
-                    val groupedRecent = recentTracks.groupBy { formatHistoryDate(it.playedAt, todayLabel, yesterdayLabel, recentLabel) }
-                    groupedRecent.forEach { (dateHeader, tracksForDate) ->
-                        item {
+                } else if (blexsySession != null) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Text(
-                                text = dateHeader.uppercase(),
-                                style = BlexsyTypography.Caption.copy(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.sp,
-                                    color = BlexsyColors.TextMuted
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
-                            )
-                        }
-                        itemsIndexed(tracksForDate) { index, track ->
-                            val isSaved = favoriteTracks.any { it.id == track.id } ||
-                                userPlaylists.any { pl -> pl.tracks.any { it.id == track.id } }
-                            TrackTile(
-                                track = track,
-                                index = index,
-                                isPlayingThis = activeTrack?.id == track.id,
-                                isFavorite = isSaved,
-                                onToggleFavorite = library?.let { repo -> { repo.toggleFavorite(track) } },
-                                onOpenArtist = onOpenArtist,
-                                onClick = {
-                                    player.play(track, recentTracks)
-                                },
-                                onMore = onTrackOptions?.let { cb -> { cb(track, recentTracks) } }
+                                text = "Putar beberapa lagu untuk melihat statistik mendengarkan global kamu.",
+                                style = BlexsyTypography.Caption,
+                                color = BlexsyColors.TextSecondary
                             )
                         }
                     }
+                }
+            }
+
+            if (blexsySession != null) {
+                item {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    BlexsyButton(
+                        text = "Hapus Akun",
+                        onClick = { showDeleteAccountSheet = true },
+                        variant = ButtonVariant.Danger,
+                        leadingIcon = IcTrashOutline,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                    )
                 }
             }
         }
@@ -516,13 +555,33 @@ fun ProfileScreen(
             title = stringResource(R.string.nav_profile),
             onDismiss = { showMoreSheet = false },
             items = listOfNotNull(
-                if (onOpenBlexsyAccount != null) {
+                if (onOpenHistory != null) {
                     ActionSheetItem(
-                        label = if (blexsySession != null) "Akun Blexsy (@${blexsySession!!.username})" else "Masuk / Daftar Akun Blexsy",
-                        icon = IcUser,
+                        label = "Riwayat Dengar",
+                        icon = IcHistory,
                         onClick = {
                             showMoreSheet = false
-                            onOpenBlexsyAccount()
+                            onOpenHistory()
+                        }
+                    )
+                } else null,
+                if (blexsySession == null && onOpenAuth != null) {
+                    ActionSheetItem(
+                        label = "Masuk / Daftar Akun Blexsy",
+                        icon = IcSignIn,
+                        onClick = {
+                            showMoreSheet = false
+                            onOpenAuth()
+                        }
+                    )
+                } else null,
+                if (blexsySession != null) {
+                    ActionSheetItem(
+                        label = "Ganti Password",
+                        icon = IcSealCheck,
+                        onClick = {
+                            showMoreSheet = false
+                            showChangePasswordSheet = true
                         }
                     )
                 } else null,
@@ -548,6 +607,33 @@ fun ProfileScreen(
                     )
                 } else null
             )
+        )
+    }
+
+    val activeSessionForEdit = blexsySession
+    if (showEditProfileSheet && activeSessionForEdit != null) {
+        EditProfileBottomSheet(
+            session = activeSessionForEdit,
+            onDismiss = { showEditProfileSheet = false },
+            onSessionChanged = { updated ->
+                onSessionChanged?.invoke(updated)
+            }
+        )
+    }
+
+    if (showChangePasswordSheet && blexsySession != null) {
+        ChangePasswordBottomSheet(
+            onDismiss = { showChangePasswordSheet = false }
+        )
+    }
+
+    if (showDeleteAccountSheet && blexsySession != null) {
+        DeleteAccountBottomSheet(
+            onDismiss = { showDeleteAccountSheet = false },
+            onDeleted = {
+                showDeleteAccountSheet = false
+                onSessionChanged?.invoke(null)
+            }
         )
     }
 
@@ -656,10 +742,14 @@ private fun formatHistoryCalendar(
 @Composable
 private fun ProfileStatItem(
     count: Int,
-    label: String
+    label: String,
+    onClick: (() -> Unit)? = null
 ) {
     Column(
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
@@ -677,6 +767,410 @@ private fun ProfileStatItem(
             style = BlexsyTypography.Caption.copy(fontSize = 12.sp),
             color = BlexsyColors.TextSecondary
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditProfileBottomSheet(
+    session: BlexsyAccountSession,
+    onDismiss: () -> Unit,
+    onSessionChanged: (BlexsyAccountSession?) -> Unit = {}
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val liveSession by BlexsyAccountManager.session.collectAsState()
+    val active = liveSession ?: session
+
+    var editDisplayName by remember(active.name, active.username) {
+        mutableStateOf(active.displayName)
+    }
+    var editAvatarSeed by remember(active.avatarSeed) {
+        mutableStateOf(active.avatarSeed.orEmpty())
+    }
+    var isUploadingAvatar by remember { mutableStateOf(false) }
+    var isSavingProfile by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val avatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        errorMessage = null
+        statusMessage = null
+        isUploadingAvatar = true
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }.getOrNull()
+            }
+            if (bytes == null) {
+                isUploadingAvatar = false
+                errorMessage = "Gagal membaca file gambar."
+                return@launch
+            }
+            BlexsyAccountManager.uploadAvatar(bytes)
+                .onSuccess { updated ->
+                    onSessionChanged(updated)
+                    statusMessage = "Foto profil diperbarui."
+                }
+                .onFailure { err ->
+                    errorMessage = err.message ?: "Gagal mengunggah avatar."
+                }
+            isUploadingAvatar = false
+        }
+    }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = BlexsyColors.SurfaceContainerHighest,
+        unfocusedContainerColor = BlexsyColors.SurfaceContainerHighest,
+        focusedBorderColor = BlexsyColors.Primary,
+        unfocusedBorderColor = BlexsyColors.Border,
+        focusedTextColor = BlexsyColors.TextPrimary,
+        unfocusedTextColor = BlexsyColors.TextPrimary,
+        cursorColor = BlexsyColors.Primary,
+        focusedLabelColor = BlexsyColors.Primary,
+        unfocusedLabelColor = BlexsyColors.TextSecondary
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = BlexsyColors.SurfaceContainer,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = BlexsyColors.TextTertiary) }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Edit Profil",
+                style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
+                color = BlexsyColors.TextPrimary
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(BlexsyColors.SurfaceContainerHigh),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AsyncImage(
+                        model = BlexsyAccountRules.resolveAvatarUrl(active, active.displayName),
+                        contentDescription = "Avatar akun",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    BlexsyButton(
+                        text = if (isUploadingAvatar) "Mengunggah..." else "Unggah Foto",
+                        onClick = { avatarPicker.launch("image/*") },
+                        variant = ButtonVariant.Secondary,
+                        size = ButtonSize.Sm,
+                        enabled = !isUploadingAvatar,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!active.avatarUrl.isNullOrBlank()) {
+                        BlexsyButton(
+                            text = "Hapus",
+                            onClick = {
+                                errorMessage = null
+                                statusMessage = null
+                                scope.launch {
+                                    BlexsyAccountManager.deleteAvatar()
+                                        .onSuccess { updated ->
+                                            onSessionChanged(updated)
+                                            statusMessage = "Foto profil dihapus."
+                                        }
+                                        .onFailure { err -> errorMessage = err.message }
+                                }
+                            },
+                            variant = ButtonVariant.Danger,
+                            size = ButtonSize.Sm
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = editDisplayName,
+                onValueChange = { if (it.length <= 100) editDisplayName = it },
+                label = { Text("Nama Tampilan") },
+                singleLine = true,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = editAvatarSeed,
+                onValueChange = { if (it.length <= 100) editAvatarSeed = it },
+                label = { Text("Seed Avatar DiceBear (opsional)") },
+                placeholder = { Text("Kosongkan untuk default", color = BlexsyColors.TextTertiary) },
+                singleLine = true,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (!statusMessage.isNullOrBlank()) {
+                Text(
+                    text = statusMessage!!,
+                    style = BlexsyTypography.Caption,
+                    color = BlexsyColors.Primary
+                )
+            }
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage!!,
+                    style = BlexsyTypography.Caption,
+                    color = BlexsyColors.Danger
+                )
+            }
+
+            val profileChanged = editDisplayName.trim() != active.displayName ||
+                editAvatarSeed.trim() != active.avatarSeed.orEmpty()
+            BlexsyButton(
+                text = "Simpan Perubahan",
+                onClick = {
+                    errorMessage = null
+                    statusMessage = null
+                    isSavingProfile = true
+                    scope.launch {
+                        val seedTrim = editAvatarSeed.trim()
+                        val res = BlexsyAccountManager.updateProfile(
+                            name = editDisplayName,
+                            avatarSeed = seedTrim.ifEmpty { null },
+                            clearAvatarSeed = seedTrim.isEmpty()
+                        )
+                        isSavingProfile = false
+                        res.onSuccess { updated ->
+                            onSessionChanged(updated)
+                            Toast.makeText(context, "Profil diperbarui", Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        }.onFailure { err ->
+                            errorMessage = err.message ?: "Gagal memperbarui profil."
+                        }
+                    }
+                },
+                isLoading = isSavingProfile,
+                enabled = !isSavingProfile && profileChanged,
+                leadingIcon = IcCheck,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChangePasswordBottomSheet(
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var curPassword by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var revokeOthers by remember { mutableStateOf(true) }
+    var isSubmitting by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = BlexsyColors.SurfaceContainerHighest,
+        unfocusedContainerColor = BlexsyColors.SurfaceContainerHighest,
+        focusedBorderColor = BlexsyColors.Primary,
+        unfocusedBorderColor = BlexsyColors.Border,
+        focusedTextColor = BlexsyColors.TextPrimary,
+        unfocusedTextColor = BlexsyColors.TextPrimary,
+        cursorColor = BlexsyColors.Primary,
+        focusedLabelColor = BlexsyColors.Primary,
+        unfocusedLabelColor = BlexsyColors.TextSecondary
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = BlexsyColors.SurfaceContainer,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = BlexsyColors.TextTertiary) }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Ganti Password",
+                style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
+                color = BlexsyColors.TextPrimary
+            )
+            OutlinedTextField(
+                value = curPassword,
+                onValueChange = { curPassword = it },
+                label = { Text("Password Saat Ini") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = newPassword,
+                onValueChange = { if (it.length <= 128) newPassword = it },
+                label = { Text("Password Baru (min 12 karakter)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Checkbox(
+                    checked = revokeOthers,
+                    onCheckedChange = { revokeOthers = it }
+                )
+                Text(
+                    text = "Keluar dari semua perangkat lain",
+                    style = BlexsyTypography.Caption,
+                    color = BlexsyColors.TextSecondary
+                )
+            }
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage!!,
+                    style = BlexsyTypography.Caption,
+                    color = BlexsyColors.Danger
+                )
+            }
+            BlexsyButton(
+                text = "Simpan Password Baru",
+                onClick = {
+                    errorMessage = null
+                    isSubmitting = true
+                    scope.launch {
+                        BlexsyAccountManager.changePassword(curPassword, newPassword, revokeOthers)
+                            .onSuccess {
+                                Toast.makeText(context, "Password akun diperbarui", Toast.LENGTH_SHORT).show()
+                                onDismiss()
+                            }
+                            .onFailure { err -> errorMessage = err.message }
+                        isSubmitting = false
+                    }
+                },
+                isLoading = isSubmitting,
+                enabled = !isSubmitting && curPassword.isNotEmpty() && newPassword.length >= 12,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DeleteAccountBottomSheet(
+    onDismiss: () -> Unit,
+    onDeleted: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var deletePassword by remember { mutableStateOf("") }
+    var isSubmitting by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = BlexsyColors.SurfaceContainerHighest,
+        unfocusedContainerColor = BlexsyColors.SurfaceContainerHighest,
+        focusedBorderColor = BlexsyColors.Danger,
+        unfocusedBorderColor = BlexsyColors.Border,
+        focusedTextColor = BlexsyColors.TextPrimary,
+        unfocusedTextColor = BlexsyColors.TextPrimary,
+        cursorColor = BlexsyColors.Danger,
+        focusedLabelColor = BlexsyColors.Danger,
+        unfocusedLabelColor = BlexsyColors.TextSecondary
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = BlexsyColors.SurfaceContainer,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = BlexsyColors.TextTertiary) }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Hapus Akun Permanen",
+                style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
+                color = BlexsyColors.Danger
+            )
+            Text(
+                text = "Semua playlist, lagu disukai, artis favorit, riwayat, avatar, dan sesi perangkat akan dihapus secara permanen dan tidak bisa dikembalikan.",
+                style = BlexsyTypography.Caption,
+                color = BlexsyColors.TextSecondary
+            )
+            OutlinedTextField(
+                value = deletePassword,
+                onValueChange = { deletePassword = it },
+                label = { Text("Konfirmasi Password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage!!,
+                    style = BlexsyTypography.Caption,
+                    color = BlexsyColors.Danger
+                )
+            }
+            BlexsyButton(
+                text = "Hapus Akun Permanen",
+                onClick = {
+                    errorMessage = null
+                    isSubmitting = true
+                    scope.launch {
+                        BlexsyAccountManager.deleteAccount(deletePassword)
+                            .onSuccess {
+                                Toast.makeText(context, "Akun berhasil dihapus", Toast.LENGTH_SHORT).show()
+                                onDeleted()
+                            }
+                            .onFailure { err -> errorMessage = err.message }
+                        isSubmitting = false
+                    }
+                },
+                variant = ButtonVariant.Danger,
+                isLoading = isSubmitting,
+                enabled = !isSubmitting && deletePassword.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
 

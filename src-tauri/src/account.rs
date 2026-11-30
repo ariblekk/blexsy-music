@@ -1,7 +1,7 @@
 use crate::models::{
-    AccountDevice, AccountPlayerSnapshot, AccountPlayerState, AccountRemoteCommand,
-    AccountSessionView, AccountSseEvent, AccountStats, AccountSyncPayload, AccountTopArtist,
-    AccountTopTrack, AlbumSummary, Playlist, Track,
+    AccountDevice, AccountPlayerSnapshot, AccountPlayerState, AccountSessionView, AccountSseEvent,
+    AccountStats, AccountSyncPayload, AccountTopArtist, AccountTopTrack, AlbumSummary,
+    ArtistSummary, Playlist, Track,
 };
 use futures_util::StreamExt;
 use reqwest::{Client, Method, StatusCode};
@@ -402,6 +402,62 @@ pub fn snapshot_to_album(v: &Value) -> Option<AlbumSummary> {
     })
 }
 
+pub fn artist_to_snapshot(artist: &ArtistSummary) -> Option<Value> {
+    if !is_spotify_track_id(&artist.id) {
+        return None;
+    }
+    let clean_name: String = artist
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if clean_name.is_empty() {
+        return None;
+    }
+    let mut name = String::new();
+    for ch in clean_name.chars() {
+        if name.len() + ch.len_utf8() > 300 {
+            break;
+        }
+        name.push(ch);
+    }
+    let img = artist
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") && s.len() <= 2048);
+    Some(json!({
+        "id": artist.id,
+        "name": name,
+        "image": img,
+    }))
+}
+
+pub fn snapshot_to_artist(v: &Value) -> Option<ArtistSummary> {
+    let id = v.get("id").and_then(value_to_string)?;
+    let name = v
+        .get("name")
+        .and_then(|s| s.as_str())?
+        .trim()
+        .to_string();
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    let image = v
+        .get("image")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    Some(ArtistSummary {
+        id,
+        name,
+        image,
+        subscribers: None,
+        channel_id: None,
+    })
+}
+
 fn value_to_string(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
         Some(s.to_string())
@@ -506,37 +562,15 @@ pub fn parse_player_snapshot(v: &Value) -> AccountPlayerSnapshot {
     }
 }
 
-pub fn parse_remote_command(v: &Value) -> Option<AccountRemoteCommand> {
-    let id = v.get("id").and_then(value_to_string)?;
-    let cmd = v.get("command")?;
-    let command_type = cmd.get("type").and_then(|s| s.as_str())?.to_string();
-    let value = cmd.get("value").filter(|x| !x.is_null()).cloned();
-    let revision = v.get("revision").and_then(|r| r.as_i64()).unwrap_or(0);
-    let created_at = v.get("created_at").and_then(|c| c.as_i64()).unwrap_or(0);
-    Some(AccountRemoteCommand {
-        id,
-        command_type,
-        value,
-        revision,
-        created_at,
-    })
-}
-
 pub fn parse_sse_frame(event_name: &str, data_str: &str) -> AccountSseEvent {
     let val = serde_json::from_str::<Value>(data_str).unwrap_or_else(|_| json!({}));
     let player = val
         .get("player")
         .filter(|p| p.is_object())
         .map(parse_player_snapshot);
-    let commands = val
-        .get("commands")
-        .and_then(|c| c.as_array())
-        .map(|arr| arr.iter().filter_map(parse_remote_command).collect())
-        .unwrap_or_default();
     AccountSseEvent {
         event: event_name.to_string(),
         player,
-        commands,
     }
 }
 
@@ -1013,6 +1047,7 @@ impl AccountClient {
 
         // 3. Fetch saved favorite tracks (/v1/me/tracks)
         let mut favorites: Vec<Track> = Vec::new();
+        let mut favorites_ok = true;
         let mut fav_offset = 0usize;
         loop {
             let path = format!("/v1/me/tracks?limit={limit}&offset={fav_offset}");
@@ -1020,6 +1055,7 @@ impl AccountClient {
                 .request_json(Method::GET, &path, Some(token), None)
                 .await?;
             if !status.is_success() {
+                favorites_ok = false;
                 break;
             }
             let items = val
@@ -1041,6 +1077,7 @@ impl AccountClient {
 
         // 4. Fetch saved albums (/v1/me/albums)
         let mut saved_albums: Vec<AlbumSummary> = Vec::new();
+        let mut albums_ok = true;
         let mut alb_offset = 0usize;
         loop {
             let path = format!("/v1/me/albums?limit={limit}&offset={alb_offset}");
@@ -1048,6 +1085,7 @@ impl AccountClient {
                 .request_json(Method::GET, &path, Some(token), None)
                 .await?;
             if !status.is_success() {
+                albums_ok = false;
                 break;
             }
             let items = val
@@ -1067,7 +1105,37 @@ impl AccountClient {
             alb_offset += count;
         }
 
-        // 5. Fetch recent listening history
+        // 5. Fetch followed/favorite artists (/v1/me/artists)
+        let mut followed_artists: Vec<ArtistSummary> = Vec::new();
+        let mut artists_ok = true;
+        let mut art_offset = 0usize;
+        loop {
+            let path = format!("/v1/me/artists?limit={limit}&offset={art_offset}");
+            let (status, val) = self
+                .request_json(Method::GET, &path, Some(token), None)
+                .await?;
+            if !status.is_success() {
+                artists_ok = false;
+                break;
+            }
+            let items = val
+                .get("items")
+                .and_then(|i| i.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let count = items.len();
+            for item in items {
+                if let Some(a) = item.get("artist").and_then(snapshot_to_artist) {
+                    followed_artists.push(a);
+                }
+            }
+            if count < limit || art_offset >= 1000 {
+                break;
+            }
+            art_offset += count;
+        }
+
+        // 6. Fetch recent listening history
         let (hist_status, hist_val) = self
             .request_json(Method::GET, "/v1/me/history?limit=40&offset=0", Some(token), None)
             .await?;
@@ -1082,14 +1150,15 @@ impl AccountClient {
             }
         }
 
-        // 6. Fetch global listening stats (/v1/me/stats)
+        // 7. Fetch global listening stats (/v1/me/stats)
         let stats = self.get_stats(token).await.ok();
 
         Ok(AccountSyncPayload {
             playlists,
             history,
-            favorites,
-            saved_albums,
+            favorites: favorites_ok.then_some(favorites),
+            saved_albums: albums_ok.then_some(saved_albums),
+            followed_artists: artists_ok.then_some(followed_artists),
             stats,
         })
     }
@@ -1180,6 +1249,48 @@ impl AccountClient {
                 "/v1/me/albums",
                 Some(token),
                 Some(json!({ "id": album_id })),
+            )
+            .await?;
+        if status == StatusCode::UNAUTHORIZED {
+            return Err("UNAUTHORIZED".into());
+        }
+        if !status.is_success() && status != StatusCode::NOT_FOUND {
+            return Err(Self::err_message(status, &val));
+        }
+        Ok(())
+    }
+
+    pub async fn save_artist(&self, token: &str, artist: &ArtistSummary) -> Result<(), String> {
+        let Some(snap) = artist_to_snapshot(artist) else {
+            return Ok(());
+        };
+        let (status, val) = self
+            .request_json(
+                Method::PUT,
+                "/v1/me/artists",
+                Some(token),
+                Some(json!({ "artist": snap })),
+            )
+            .await?;
+        if status == StatusCode::UNAUTHORIZED {
+            return Err("UNAUTHORIZED".into());
+        }
+        if !status.is_success() {
+            return Err(Self::err_message(status, &val));
+        }
+        Ok(())
+    }
+
+    pub async fn remove_artist(&self, token: &str, artist_id: &str) -> Result<(), String> {
+        if !is_spotify_track_id(artist_id) {
+            return Ok(());
+        }
+        let (status, val) = self
+            .request_json(
+                Method::DELETE,
+                "/v1/me/artists",
+                Some(token),
+                Some(json!({ "id": artist_id })),
             )
             .await?;
         if status == StatusCode::UNAUTHORIZED {
@@ -1620,52 +1731,6 @@ impl AccountClient {
         Ok(parse_player_snapshot(&val))
     }
 
-    pub async fn send_player_command(
-        &self,
-        token: &str,
-        revision: i64,
-        command_type: &str,
-        value: Option<Value>,
-    ) -> Result<Value, String> {
-        let mut body = serde_json::Map::new();
-        body.insert("revision".into(), json!(revision));
-        body.insert("type".into(), json!(command_type));
-        if let Some(v) = value {
-            if !v.is_null() {
-                body.insert("value".into(), v);
-            }
-        }
-        let (status, val) = self
-            .request_json(
-                Method::POST,
-                "/v1/me/player/commands",
-                Some(token),
-                Some(Value::Object(body)),
-            )
-            .await?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err("UNAUTHORIZED".into());
-        }
-        if !status.is_success() {
-            return Err(Self::err_message(status, &val));
-        }
-        Ok(val)
-    }
-
-    pub async fn ack_player_command(&self, token: &str, command_id: &str) -> Result<(), String> {
-        let path = format!("/v1/me/player/commands/{}", urlencoding::encode(command_id));
-        let (status, val) = self
-            .request_json(Method::DELETE, &path, Some(token), None)
-            .await?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err("UNAUTHORIZED".into());
-        }
-        if !status.is_success() && status != StatusCode::NOT_FOUND {
-            return Err(Self::err_message(status, &val));
-        }
-        Ok(())
-    }
-
     /// Streams `GET /v1/me/events` SSE frames until disconnect or revocation.
     /// Returns `Ok(true)` if the session was revoked (`401` or `revoked` event), `Ok(false)` on transient close.
     pub async fn stream_events_once<F>(&self, token: &str, mut on_event: F) -> Result<bool, String>
@@ -1685,7 +1750,6 @@ impl AccountClient {
             on_event(AccountSseEvent {
                 event: "revoked".into(),
                 player: None,
-                commands: Vec::new(),
             });
             return Ok(true);
         }
@@ -1849,16 +1913,11 @@ mod tests {
             &json!({
                 "user_id": "u1",
                 "player": active,
-                "commands": [
-                    {"id": "cmd1", "command": {"type": "seek", "value": 42000}, "revision": 4, "created_at": 1795900015}
-                ]
             })
             .to_string(),
         );
         assert_eq!(sse.event, "change");
-        assert_eq!(sse.commands.len(), 1);
-        assert_eq!(sse.commands[0].command_type, "seek");
-        assert_eq!(sse.commands[0].value, Some(json!(42000)));
+        assert_eq!(sse.player.as_ref().map(|p| p.revision), Some(4));
 
         let alb = AlbumSummary {
             id: "23NgAzXBCwZdtwBn5hQzD5".into(),
@@ -1872,5 +1931,26 @@ mod tests {
         let alb_rt = snapshot_to_album(&alb_snap).expect("album roundtrip");
         assert_eq!(alb_rt.id, alb.id);
         assert_eq!(alb_rt.artist, "Artist A, Artist B");
+
+        let art = ArtistSummary {
+            id: "06HL4z0CvFAxyc27GXpf02".into(),
+            name: "Taylor Swift".into(),
+            image: Some("https://i.scdn.co/image/ts".into()),
+            subscribers: None,
+            channel_id: None,
+        };
+        let art_snap = artist_to_snapshot(&art).expect("artist snapshot");
+        let art_rt = snapshot_to_artist(&art_snap).expect("artist roundtrip");
+        assert_eq!(art_rt.id, art.id);
+        assert_eq!(art_rt.name, "Taylor Swift");
+        assert_eq!(art_rt.image.as_deref(), Some("https://i.scdn.co/image/ts"));
+        let bad_art = ArtistSummary {
+            id: "not-a-spotify-id".into(),
+            name: "Bad".into(),
+            image: None,
+            subscribers: None,
+            channel_id: None,
+        };
+        assert!(artist_to_snapshot(&bad_art).is_none());
     }
 }

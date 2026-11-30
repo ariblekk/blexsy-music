@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { X } from "lucide-react";
+import { ChangelogDialog } from "@/components/changelog-dialog";
 import { EQ_BANDS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS, normalizeEqBands } from "@/lib/audio-eq";
 import type { AppUpdateInfo, DesktopSettings } from "@/types";
 
@@ -21,6 +23,8 @@ export function SettingsDialog({
   settings, discordStatus, dataDirPath, updateInfo, isCheckingUpdate, updateError,
   onClose, onSettingsChange, onNormalization, onClearCache, onCheckUpdate, onOpenExternalUrl,
 }: SettingsDialogProps) {
+  const [showChangelog, setShowChangelog] = useState(false);
+
   return (
     <div
       className="modal-backdrop"
@@ -311,15 +315,23 @@ export function SettingsDialog({
                     : "Cek rilis terbaru dari GitHub Releases"}
                 </div>
               </div>
-              {onCheckUpdate && (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
                 <button
                   className="section-action"
-                  onClick={onCheckUpdate}
-                  disabled={!!isCheckingUpdate}
+                  onClick={() => setShowChangelog(true)}
                 >
-                  {isCheckingUpdate ? "Mengecek..." : "Cek Update"}
+                  Changelog
                 </button>
-              )}
+                {onCheckUpdate && (
+                  <button
+                    className="section-action"
+                    onClick={onCheckUpdate}
+                    disabled={!!isCheckingUpdate}
+                  >
+                    {isCheckingUpdate ? "Mengecek..." : "Cek Update"}
+                  </button>
+                )}
+              </div>
             </div>
             {updateInfo?.hasUpdate && (
               <div
@@ -374,6 +386,9 @@ export function SettingsDialog({
           </div>
         </div>
       </div>
+      {showChangelog && (
+        <ChangelogDialog onClose={() => setShowChangelog(false)} />
+      )}
     </div>
   );
 }

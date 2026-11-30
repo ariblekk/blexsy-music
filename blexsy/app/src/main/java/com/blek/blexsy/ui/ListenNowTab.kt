@@ -2,19 +2,13 @@ package com.blek.blexsy.ui
 
 import com.blek.blexsy.R
 import androidx.compose.ui.res.stringResource
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,52 +21,31 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import com.blek.blexsy.BuildConfig
-import com.blek.blexsy.data.BlexsyApiClient
-import com.blek.blexsy.data.LibraryRepository
 import com.blek.blexsy.model.ArtistSummary
 import com.blek.blexsy.model.ChartFeed
-import com.blek.blexsy.model.FeaturedItem
 import com.blek.blexsy.model.HomeSectionItem
 import com.blek.blexsy.model.Playlist
 import com.blek.blexsy.model.Track
 import com.blek.blexsy.model.toHighResArtwork
-import com.blek.blexsy.player.BlexsyAudioPlayer
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.absoluteValue
-import kotlin.math.roundToInt
 
 /**
  * Header line under a chart title: how many tracks are ranked and when Spotify last refreshed it.
@@ -127,22 +100,17 @@ internal fun ListenNowTab(
     favorites: List<Track>,
     favoriteArtists: List<ArtistSummary> = emptyList(),
     collectionPlaylists: List<Playlist> = emptyList(),
-    madeForYouPlaylists: List<Playlist> = emptyList(),
     dynamicSections: List<HomeSectionItem> = emptyList(),
     playCounts: Map<String, Int> = emptyMap(),
     activeTrack: Track?,
     isPlaying: Boolean = false,
-    loadingAlbumId: String? = null,
     isLoading: Boolean,
     onPlayChart: (Track, List<Track>) -> Unit,
     onSeeAllChart: () -> Unit,
     onPlayRecent: (List<Track>) -> Unit,
-    onSeeAllLiked: () -> Unit,
-    onToggleFavorite: (Track) -> Unit,
     onOpenArtist: (String) -> Unit,
     onOpenPlaylist: (Playlist) -> Unit = {},
     onSeeAllPlaylists: (() -> Unit)? = null,
-    onTrackOptions: (Track, List<Track>) -> Unit,
     onTogglePlayPause: (() -> Unit)? = null
 ) {
     // Keyed on library sources only. `activeTrack`, `recentTracks` and `playCounts` all change on
@@ -185,28 +153,6 @@ internal fun ListenNowTab(
 
         if (isLoading && heroTracks.isNotEmpty() && tracks.isEmpty()) {
             item { HomeFeedSkeleton() }
-        }
-
-        // Personalized Spotify "Made For You" mixes (Daily Mix, Discover Weekly, Release Radar, On Repeat)
-        if (madeForYouPlaylists.isNotEmpty()) {
-            item {
-                SectionHeader(
-                    kicker = "MADE FOR YOU",
-                    title = "Made For You"
-                )
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(madeForYouPlaylists, key = { "made-for-you:${it.id}" }) { playlist ->
-                        PlaylistCard(
-                            playlist = playlist,
-                            onClick = { onOpenPlaylist(playlist) }
-                        )
-                    }
-                }
-            }
         }
 
         // Server-driven recommendation shelves (e.g. YouTube "Pilihan cepat").
@@ -497,7 +443,6 @@ internal fun ArtistStyleHeroCarousel(
             val track = tracks.getOrNull(pageIndex) ?: return@AnimatedContent
             val isCurrent = activeTrack?.id == track.id
             val isPlayingThis = isCurrent && isPlaying
-            val isPausedThis = isCurrent && !isPlaying
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -553,151 +498,6 @@ internal fun ArtistStyleHeroCarousel(
                     isPlaying = isPlayingThis,
                     size = 52
                 )
-            }
-        }
-    }
-}
-
-@Composable
-internal fun FeaturedCustomHero(item: FeaturedItem, onClick: () -> Unit) {
-    // ponytail: 2 variants for featured card: banner (external/link/promo) or track (music/playable)
-    when (item.layout.lowercase()) {
-        "banner" -> FeaturedBannerCard(item = item, onClick = onClick)
-        else -> FeaturedTrackCard(item = item, onClick = onClick)
-    }
-}
-
-@Composable
-internal fun FeaturedBannerCard(item: FeaturedItem, onClick: () -> Unit) {
-    FeaturedCardLayout(
-        item = item,
-        onClick = onClick,
-        buttonText = stringResource(R.string.featured_action_open)
-    )
-}
-
-@Composable
-internal fun FeaturedTrackCard(item: FeaturedItem, onClick: () -> Unit) {
-    FeaturedCardLayout(
-        item = item,
-        onClick = onClick,
-        buttonText = stringResource(R.string.featured_action_listen_now)
-    )
-}
-
-@Composable
-private fun FeaturedCardLayout(
-    item: FeaturedItem,
-    onClick: () -> Unit,
-    buttonText: String
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(BlexsyColors.SurfaceContainerHigh)
-            .padding(12.dp)
-    ) {
-        Column {
-            // 1. Artwork 16:9 with kicker badge & options
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black)
-            ) {
-                if (!item.imageUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = item.imageUrl.toHighResArtwork(),
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(BlexsyColors.SurfaceContainer)
-                    )
-                }
-
-                // 3-dots top-right
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.55f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = IcDotsThreeVertical,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // 2. Bottom Row: Title + Subtitle and Pill Action Button
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 12.dp)
-                ) {
-                    Text(
-                        text = item.title,
-                        style = BlexsyTypography.Title.copy(
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (item.subtitle.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = item.subtitle,
-                            style = BlexsyTypography.BodyMuted.copy(
-                                fontSize = 13.sp,
-                                lineHeight = 17.sp,
-                                color = Color.White.copy(alpha = 0.8f)
-                            )
-                        )
-                    }
-                }
-
-                // Pill Button
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.White)
-                        .clickable(onClick = onClick)
-                        .padding(horizontal = 18.dp, vertical = 9.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = buttonText,
-                        style = BlexsyTypography.Caption.copy(
-                            color = Color.Black,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
-                    )
-                }
             }
         }
     }
@@ -770,7 +570,7 @@ internal fun PlaylistCard(
     modifier: Modifier = Modifier.width(152.dp),
     image: String? = null
 ) {
-    val isLiked = playlist.id == "liked"
+    val isLiked = playlist.id == "liked-songs"
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))

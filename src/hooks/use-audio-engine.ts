@@ -130,11 +130,26 @@ export function useAudioEngine(audioRef: RefObject<HTMLAudioElement | null>) {
     [fetchAndCache]
   );
 
+  const invalidatePrefetchCache = useCallback((trackId?: string) => {
+    if (trackId) {
+      prefetchCacheRef.current.delete(trackId);
+      prefetchInflightRef.current.delete(trackId);
+    } else {
+      prefetchCacheRef.current.clear();
+      prefetchInflightRef.current.clear();
+    }
+  }, []);
+
   const resolveOrPrefetchStream = useCallback(
-    async (track: Track): Promise<ResolvedTrackStream> => {
-      const hit = prefetchCacheRef.current.get(track.id);
-      if (hit && Date.now() - hit.cachedAt < PREFETCH_TTL_MS) {
-        return hit.result;
+    async (track: Track, forceRefresh = false): Promise<ResolvedTrackStream> => {
+      if (forceRefresh) {
+        prefetchCacheRef.current.delete(track.id);
+        prefetchInflightRef.current.delete(track.id);
+      } else {
+        const hit = prefetchCacheRef.current.get(track.id);
+        if (hit && Date.now() - hit.cachedAt < PREFETCH_TTL_MS) {
+          return hit.result;
+        }
       }
       return fetchAndCache(track);
     },
@@ -146,5 +161,6 @@ export function useAudioEngine(audioRef: RefObject<HTMLAudioElement | null>) {
     applyAudioNodes,
     prefetchTrackStream,
     resolveOrPrefetchStream,
+    invalidatePrefetchCache,
   };
 }

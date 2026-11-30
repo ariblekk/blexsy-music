@@ -470,9 +470,11 @@ pub struct AccountSyncPayload {
     pub playlists: Vec<Playlist>,
     pub history: Vec<Track>,
     #[serde(default)]
-    pub favorites: Vec<Track>,
+    pub favorites: Option<Vec<Track>>,
     #[serde(default)]
-    pub saved_albums: Vec<AlbumSummary>,
+    pub saved_albums: Option<Vec<AlbumSummary>>,
+    #[serde(default)]
+    pub followed_artists: Option<Vec<ArtistSummary>>,
     #[serde(default)]
     pub stats: Option<AccountStats>,
 }
@@ -524,22 +526,9 @@ pub struct AccountPlayerSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct AccountRemoteCommand {
-    pub id: String,
-    pub command_type: String,
-    #[serde(default)]
-    pub value: Option<serde_json::Value>,
-    pub revision: i64,
-    pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 pub struct AccountSseEvent {
     pub event: String,
     pub player: Option<AccountPlayerSnapshot>,
-    #[serde(default)]
-    pub commands: Vec<AccountRemoteCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

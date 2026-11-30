@@ -54,7 +54,7 @@ import kotlin.math.roundToInt
 sealed class BlexsyScreen {
     object Main : BlexsyScreen()
     object Profile : BlexsyScreen()
-    object Account : BlexsyScreen()
+    object ListeningHistory : BlexsyScreen()
     data class Artist(val id: String) : BlexsyScreen()
     data class Album(val id: String) : BlexsyScreen()
     data class PlaylistDetail(val playlist: Playlist, val isUserCreated: Boolean = false) : BlexsyScreen()

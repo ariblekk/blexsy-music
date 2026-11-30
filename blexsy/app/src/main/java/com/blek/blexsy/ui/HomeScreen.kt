@@ -1,7 +1,5 @@
 package com.blek.blexsy.ui
 
-import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import com.blek.blexsy.BuildConfig
@@ -20,11 +18,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.blek.blexsy.data.BlexsyAccountManager
 import com.blek.blexsy.data.BlexsyAccountPlayerSnapshot
@@ -45,17 +41,10 @@ import com.blek.blexsy.model.TrackCredits
 import com.blek.blexsy.model.isCatalogArtistId
 import com.blek.blexsy.player.BlexsyAudioPlayer
 import com.blek.blexsy.player.PlaybackRepeatMode
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -131,7 +120,7 @@ fun HomeScreen(
     val collectionPlaylists = remember(playlists, favorites, likedBangersTitle) {
         buildList {
             if (favorites.isNotEmpty()) {
-                add(Playlist(id = "liked", name = likedBangersTitle, tracks = favorites))
+                add(Playlist(id = "liked-songs", name = likedBangersTitle, tracks = favorites))
             }
             addAll(playlists)
         }
@@ -190,6 +179,8 @@ fun HomeScreen(
     var isImportingSpotify by remember { mutableStateOf(false) }
     var showPlaylistOptionsSheet by remember { mutableStateOf(false) }
     var showProfileOptionsSheet by remember { mutableStateOf(false) }
+    var showAuthSheet by remember { mutableStateOf(false) }
+    var showChangePasswordSheet by remember { mutableStateOf(false) }
     var showDeviceConnectSheet by remember { mutableStateOf(false) }
     var availableAppUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showLogoutConfirmDialog by remember { mutableStateOf(false) }
@@ -287,14 +278,12 @@ fun HomeScreen(
     val activeTrack by player.currentTrack.collectAsState()
     val isPlaying by player.isPlaying.collectAsState()
     var yieldedToRemote by remember { mutableStateOf(false) }
-    var localClaimUntilMs by remember { mutableStateOf(0L) }
     var prevRemotePlayer by remember { mutableStateOf<BlexsyAccountPlayerSnapshot?>(null) }
 
     val handleResumeRemotePlayback: (BlexsyAccountPlayerSnapshot) -> Unit = { snap ->
         val state = snap.state
         if (state != null) {
             yieldedToRemote = false
-            localClaimUntilMs = System.currentTimeMillis() + 6_000L
             prevRemotePlayer = snap
             val trackWithYt = if (state.youtubeId.isNotBlank() && state.track.youtubeId.isNullOrBlank()) {
                 state.track.copy(youtubeId = state.youtubeId)
@@ -309,12 +298,6 @@ fun HomeScreen(
             val seekTargetMs = BlexsyAccountRules.computeSyncedPositionMs(snap)
             player.play(trackWithYt, handoffQueue)
             scope.launch {
-                val myDevId = BlexsyAccountManager.session.value?.deviceId
-                if (!myDevId.isNullOrBlank() && snap.deviceId != myDevId) {
-                    BlexsyAccountManager.transferPlayback(myDevId).onSuccess { updated ->
-                        prevRemotePlayer = updated
-                    }
-                }
                 if (seekTargetMs > 1_500L) {
                     delay(1_200L)
                     player.seekTo(seekTargetMs)
@@ -325,9 +308,9 @@ fun HomeScreen(
 
     fun applyRemotePlayerSnapshot(snap: BlexsyAccountPlayerSnapshot) {
         val prev = prevRemotePlayer
+        if (prev != null && snap.revision < prev.revision) return
         prevRemotePlayer = snap
         val myDevId = BlexsyAccountManager.session.value?.deviceId ?: return
-        if (System.currentTimeMillis() < localClaimUntilMs) return
 
         val action = BlexsyAccountRules.decideRemotePlaybackAction(
             myDeviceId = myDevId,
@@ -345,6 +328,7 @@ fun HomeScreen(
                 Toast.makeText(context, "Dijeda — sedang diputar di $devName", Toast.LENGTH_SHORT).show()
             }
             RemotePlaybackAction.TAKEOVER_PLAY -> {
+                if (BlexsyAccountManager.isCheckingPlaybackOwnership) return
                 handleResumeRemotePlayback(snap)
                 val title = snap.state?.track?.displayTitle ?: "lagu"
                 Toast.makeText(context, "Melanjutkan \"$title\" di perangkat ini", Toast.LENGTH_SHORT).show()
@@ -353,14 +337,11 @@ fun HomeScreen(
         }
     }
 
-    // Live SSE event stream (/v1/me/events) for instant handoff, auto-pause, and remote commands
-    val handledCommandIds = remember { mutableSetOf<String>() }
+    // Live SSE event stream (/v1/me/events) for instant handoff and auto-pause
     LaunchedEffect(blexsyAccountSession?.token) {
         if (blexsyAccountSession == null) {
             prevRemotePlayer = null
             yieldedToRemote = false
-            localClaimUntilMs = 0L
-            handledCommandIds.clear()
             return@LaunchedEffect
         }
         launch {
@@ -371,64 +352,25 @@ fun HomeScreen(
             }
         }
         launch {
+            var seenInitialSync = false
+            var lastSyncAtMs = 0L
+            var pendingSyncJob: kotlinx.coroutines.Job? = null
+            fun scheduleLibrarySync() {
+                pendingSyncJob?.cancel()
+                pendingSyncJob = launch {
+                    val waitMs = maxOf(350L, 2_000L - (System.currentTimeMillis() - lastSyncAtMs))
+                    delay(waitMs)
+                    lastSyncAtMs = System.currentTimeMillis()
+                    BlexsyAccountManager.syncLibrary(library)
+                }
+            }
             BlexsyAccountManager.sseEvents.collect { ev ->
                 ev.player?.let { applyRemotePlayerSnapshot(it) }
-                if (ev.commands.isNotEmpty()) {
-                    var executedAny = false
-                    for (cmd in ev.commands) {
-                        if (!handledCommandIds.add(cmd.id)) continue
-                        if (handledCommandIds.size > 200) {
-                            handledCommandIds.clear()
-                            handledCommandIds.add(cmd.id)
-                        }
-                        when (cmd.commandType) {
-                            "play" -> if (!player.isPlaying.value) player.resume()
-                            "pause" -> if (player.isPlaying.value) player.pause()
-                            "next" -> player.next()
-                            "previous" -> player.previous()
-                            "seek" -> {
-                                val targetMs = cmd.value?.jsonPrimitive?.longOrNull
-                                if (targetMs != null) player.seekTo(targetMs.coerceAtLeast(0L))
-                            }
-                            "repeat" -> {
-                                val desired = when (cmd.value?.jsonPrimitive?.contentOrNull) {
-                                    "track" -> PlaybackRepeatMode.ONE
-                                    "context" -> PlaybackRepeatMode.ALL
-                                    else -> PlaybackRepeatMode.OFF
-                                }
-                                var guard = 0
-                                while (player.repeatMode.value != desired && guard < 3) {
-                                    player.toggleRepeat()
-                                    guard += 1
-                                }
-                            }
-                        }
-                        executedAny = true
-                        BlexsyAccountManager.ackPlayerCommandAsync(cmd.id)
-                    }
-                    if (executedAny) {
-                        delay(350L)
-                        val cur = player.currentTrack.value
-                        val ytId = cur?.youtubeId?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
-                            ?: cur?.let { InnerTubeService.cachedVideoIdFor(it) }
-                                ?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
-                        if (cur != null && ytId != null) {
-                            val repeatWire = when (player.repeatMode.value) {
-                                PlaybackRepeatMode.ONE -> "track"
-                                PlaybackRepeatMode.ALL -> "context"
-                                PlaybackRepeatMode.OFF -> "off"
-                            }
-                            BlexsyAccountManager.pushPlayerState(
-                                track = cur,
-                                youtubeId = ytId,
-                                positionMs = player.positionMs.value,
-                                playing = player.isPlaying.value,
-                                queue = player.queue.value,
-                                forceClaim = false,
-                                repeat = repeatWire
-                            )?.let { prevRemotePlayer = it }
-                        }
-                    }
+                if (ev.event == "sync") {
+                    if (seenInitialSync) scheduleLibrarySync()
+                    seenInitialSync = true
+                } else if (ev.isAccountMutation) {
+                    scheduleLibrarySync()
                 }
             }
         }
@@ -444,11 +386,9 @@ fun HomeScreen(
     LaunchedEffect(blexsyAccountSession?.token, activeTrack?.id, activeTrack?.youtubeId, isPlaying) {
         if (blexsyAccountSession == null) return@LaunchedEffect
         val track = activeTrack ?: return@LaunchedEffect
+        if (BlexsyAccountManager.remotePlayer.value?.deviceId != blexsyAccountSession?.deviceId) return@LaunchedEffect
+        if (isPlaying) yieldedToRemote = false
         if (!isPlaying && yieldedToRemote) return@LaunchedEffect
-        if (isPlaying) {
-            yieldedToRemote = false
-            localClaimUntilMs = System.currentTimeMillis() + 8_000L
-        }
         val ytId = track.youtubeId?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
             ?: InnerTubeService.cachedVideoIdFor(track)?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
             ?: return@LaunchedEffect
@@ -464,11 +404,11 @@ fun HomeScreen(
             positionMs = player.positionMs.value,
             playing = isPlaying,
             queue = player.queue.value,
-            forceClaim = true,
             repeat = repeatWire
         )
-        localClaimUntilMs = 0L
-        if (pushed != null) {
+        if (pushed?.conflict == true) {
+            applyRemotePlayerSnapshot(pushed)
+        } else if (pushed != null) {
             prevRemotePlayer = pushed
         }
         if (isPlaying) {
@@ -490,7 +430,6 @@ fun HomeScreen(
                     positionMs = player.positionMs.value,
                     playing = true,
                     queue = player.queue.value,
-                    forceClaim = false,
                     repeat = curRepeatWire
                 )
                 if (hb?.conflict == true) {
@@ -676,19 +615,35 @@ fun HomeScreen(
         ActionSheet(
             title = stringResource(R.string.nav_profile),
             onDismiss = { showProfileOptionsSheet = false },
-            items = listOf(
+            items = listOfNotNull(
                 ActionSheetItem(
-                    label = if (blexsyAccountSession != null) {
-                        "Akun Blexsy (@${blexsyAccountSession!!.username})"
-                    } else {
-                        "Masuk / Daftar Akun Blexsy"
-                    },
-                    icon = IcSignIn,
+                    label = "Riwayat Dengar",
+                    icon = IcHistory,
                     onClick = {
                         showProfileOptionsSheet = false
-                        navigateTo(BlexsyScreen.Account)
+                        navigateTo(BlexsyScreen.ListeningHistory)
                     }
                 ),
+                if (blexsyAccountSession == null) {
+                    ActionSheetItem(
+                        label = "Masuk / Daftar Akun Blexsy",
+                        icon = IcSignIn,
+                        onClick = {
+                            showProfileOptionsSheet = false
+                            showAuthSheet = true
+                        }
+                    )
+                } else null,
+                if (blexsyAccountSession != null) {
+                    ActionSheetItem(
+                        label = "Ganti Password",
+                        icon = IcSealCheck,
+                        onClick = {
+                            showProfileOptionsSheet = false
+                            showChangePasswordSheet = true
+                        }
+                    )
+                } else null,
                 ActionSheetItem(
                     label = stringResource(R.string.profile_more_settings),
                     icon = IcGearSix,
@@ -707,6 +662,12 @@ fun HomeScreen(
                     }
                 )
             )
+        )
+    }
+
+    if (showChangePasswordSheet && blexsyAccountSession != null) {
+        ChangePasswordBottomSheet(
+            onDismiss = { showChangePasswordSheet = false }
         )
     }
 
@@ -802,26 +763,6 @@ fun HomeScreen(
             // Detail screens rendering
             if (screenStack.last() != BlexsyScreen.Main) {
                 when (val current = screenStack.last()) {
-                    is BlexsyScreen.Account -> {
-                        BlexsyAccountScreen(
-                            library = library,
-                            onBack = ::popBack,
-                            onResumeRemotePlayback = handleResumeRemotePlayback,
-                            onTransferredAway = {
-                                yieldedToRemote = true
-                                player.pause()
-                            },
-                            onSessionChanged = { sess ->
-                                if (sess != null) {
-                                    userName = sess.displayName
-                                    userEmail = "@${sess.username} • ${sess.deviceName}"
-                                } else {
-                                    userName = initialUserName
-                                    userEmail = localAccountLabel
-                                }
-                            }
-                        )
-                    }
                     is BlexsyScreen.Artist -> {
                         key(current.id) {
                             ArtistDetailScreen(
@@ -857,6 +798,17 @@ fun HomeScreen(
                             bottomNav = detailBottomNav
                         )
                     }
+                    is BlexsyScreen.ListeningHistory -> {
+                        ListeningHistoryScreen(
+                            player = player,
+                            library = library,
+                            onBack = ::popBack,
+                            onTrackOptions = ::showTrackOptions,
+                            onOpenArtist = ::openArtistFor,
+                            onExpandPlayer = { showFullPlayer = true },
+                            bottomNav = detailBottomNav
+                        )
+                    }
                     is BlexsyScreen.Profile -> {
                         ProfileScreen(
                             userName = userName,
@@ -866,11 +818,18 @@ fun HomeScreen(
                             library = library,
                             onBack = ::popBack,
                             onLogout = handleLogout,
-                            onOpenBlexsyAccount = { navigateTo(BlexsyScreen.Account) },
-                            onResumeRemotePlayback = handleResumeRemotePlayback,
+                            onOpenHistory = { navigateTo(BlexsyScreen.ListeningHistory) },
+                            onOpenAuth = { showAuthSheet = true },
+                            onSessionChanged = { sess ->
+                                if (sess != null) {
+                                    userName = sess.displayName
+                                    userEmail = "@${sess.username} • ${sess.deviceName}"
+                                } else {
+                                    userName = initialUserName
+                                    userEmail = localAccountLabel
+                                }
+                            },
                             onOpenSettings = { navigateTo(BlexsyScreen.Settings) },
-                            onOpenPlaylist = { p -> navigateTo(BlexsyScreen.PlaylistDetail(p, false)) },
-                            onTrackOptions = ::showTrackOptions,
                             onOpenArtist = ::openArtistFor,
                             onExpandPlayer = { showFullPlayer = true },
                             bottomNav = detailBottomNav
@@ -1047,23 +1006,9 @@ fun HomeScreen(
                                 )
                             },
                             onPlayRecent = { list -> player.play(list.first(), list) },
-                            onSeeAllLiked = {
-                                navigateTo(
-                                    BlexsyScreen.PlaylistDetail(
-                                        Playlist(
-                                            id = "liked-songs",
-                                            name = likedBangersTitle,
-                                            tracks = favorites
-                                        ),
-                                        isUserCreated = false
-                                    )
-                                )
-                            },
-                            onToggleFavorite = ::handlePlusOrCheckTrack,
                             onOpenArtist = { artistId -> navigateTo(BlexsyScreen.Artist(artistId)) },
-                            onOpenPlaylist = { p -> navigateTo(BlexsyScreen.PlaylistDetail(p, isUserCreated = p.id != "liked")) },
-                            onSeeAllPlaylists = { selectedTab = 2 },
-                            onTrackOptions = ::showTrackOptions
+                            onOpenPlaylist = { p -> navigateTo(BlexsyScreen.PlaylistDetail(p, isUserCreated = p.id != "liked-songs")) },
+                            onSeeAllPlaylists = { selectedTab = 2 }
                         )
                     }
                 }
@@ -1091,7 +1036,6 @@ fun HomeScreen(
                 2 -> LibraryTab(
                     contentTopPadding = contentTopPadding,
                     contentBottomPadding = contentBottomPadding,
-                    isLoading = isLoadingHome,
                     favorites = favorites,
                     playlists = playlists,
                     savedAlbums = savedAlbums,
@@ -1121,11 +1065,18 @@ fun HomeScreen(
                     library = library,
                     onBack = {},
                     onLogout = handleLogout,
-                    onOpenBlexsyAccount = { navigateTo(BlexsyScreen.Account) },
-                    onResumeRemotePlayback = handleResumeRemotePlayback,
+                    onOpenHistory = { navigateTo(BlexsyScreen.ListeningHistory) },
+                    onOpenAuth = { showAuthSheet = true },
+                    onSessionChanged = { sess ->
+                        if (sess != null) {
+                            userName = sess.displayName
+                            userEmail = "@${sess.username} • ${sess.deviceName}"
+                        } else {
+                            userName = initialUserName
+                            userEmail = localAccountLabel
+                        }
+                    },
                     onOpenSettings = { navigateTo(BlexsyScreen.Settings) },
-                    onOpenPlaylist = { p -> navigateTo(BlexsyScreen.PlaylistDetail(p, false)) },
-                    onTrackOptions = ::showTrackOptions,
                     onOpenArtist = ::openArtistFor,
                     embedded = true,
                     embeddedTopPadding = contentTopPadding,
@@ -1152,22 +1103,6 @@ fun HomeScreen(
                         else Modifier
                     ),
                 actions = {
-                    val blexsyRemote by BlexsyAccountManager.remotePlayer.collectAsState()
-                    val isRemoteActive = blexsyAccountSession != null &&
-                        blexsyRemote?.state != null &&
-                        !blexsyRemote?.deviceId.isNullOrBlank() &&
-                        blexsyRemote?.deviceId != blexsyAccountSession?.deviceId
-                    IconButton(
-                        onClick = { showDeviceConnectSheet = true },
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Icon(
-                            imageVector = IcMonitorSpeaker,
-                            contentDescription = "Hubungkan ke perangkat",
-                            tint = if (isRemoteActive) BlexsyColors.Primary else BlexsyColors.TextPrimary,
-                            modifier = Modifier.size(21.dp)
-                        )
-                    }
                     when (selectedTab) {
                         2 -> IconButton(
                             onClick = {
@@ -1282,6 +1217,17 @@ fun HomeScreen(
     }
     }
 
+    if (showAuthSheet) {
+        BlexsyAuthBottomSheet(
+            library = library,
+            onDismiss = { showAuthSheet = false },
+            onSessionChanged = { sess ->
+                userName = sess.displayName
+                userEmail = "@${sess.username} • ${sess.deviceName}"
+            }
+        )
+    }
+
     if (showDeviceConnectSheet) {
         DeviceConnectBottomSheet(
             onDismiss = { showDeviceConnectSheet = false },
@@ -1290,8 +1236,8 @@ fun HomeScreen(
                 yieldedToRemote = true
                 player.pause()
             },
-            onOpenAccount = {
-                navigateTo(BlexsyScreen.Account)
+            onOpenAuth = {
+                showAuthSheet = true
             }
         )
     }

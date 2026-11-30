@@ -87,6 +87,7 @@ fun MiniPlayer(
     val isBuffering by player.isBuffering.collectAsState()
     val accountSession by BlexsyAccountManager.session.collectAsState()
     val remotePlayer by BlexsyAccountManager.remotePlayer.collectAsState()
+    val devices by BlexsyAccountManager.devices.collectAsState()
     val openDeviceConnect = LocalOpenDeviceConnect.current
     val isRemoteActive = accountSession != null &&
         remotePlayer?.state != null &&
@@ -109,7 +110,6 @@ fun MiniPlayer(
         modifier = modifier
     ) {
         track?.let { currentTrack ->
-            val layout = rememberBlexsyLayoutSpec()
             val totalMs = if (dur > 0) dur else (currentTrack.durationMs ?: 0L)
             val progress = if (totalMs > 0) (pos.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
 
@@ -305,7 +305,9 @@ fun MiniPlayer(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = displayedTrack.artist,
+                                        text = if (isRemoteActive) {
+                                            "Diputar di ${devices.firstOrNull { it.id == remotePlayer?.deviceId }?.name ?: "perangkat lain"}"
+                                        } else displayedTrack.artist,
                                         style = BlexsyTypography.Subtitle.copy(
                                             fontSize = 12.sp,
                                             shadow = Shadow(
@@ -338,25 +340,11 @@ fun MiniPlayer(
                             }
                         }
 
-                        if (layout.isTablet) {
-                            IconButton(
-                                onClick = {
-                                    lastSwipeDirection = 1
-                                    player.previous()
-                                },
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Icon(
-                                    imageVector = IcSkipBack,
-                                    contentDescription = stringResource(R.string.a11y_previous),
-                                    tint = BlexsyColors.TextPrimary,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        }
-
                         IconButton(
-                            onClick = { player.togglePlayPause() },
+                            onClick = {
+                                if (isRemoteActive && openDeviceConnect != null) openDeviceConnect()
+                                else player.togglePlayPause()
+                            },
                             modifier = Modifier.size(40.dp)
                         ) {
                             if (isBuffering) {
@@ -367,27 +355,13 @@ fun MiniPlayer(
                             } else {
                                 Icon(
                                     imageVector = if (isPlaying) IcPause else IcPlay,
-                                    contentDescription = stringResource(if (isPlaying) R.string.player_pause else R.string.player_play),
+                                    contentDescription = if (isRemoteActive) "Pindahkan pemutaran ke perangkat ini" else stringResource(if (isPlaying) R.string.player_pause else R.string.player_play),
                                     tint = BlexsyColors.TextPrimary,
                                     modifier = Modifier.size(26.dp)
                                 )
                             }
                         }
 
-                        IconButton(
-                            onClick = {
-                                lastSwipeDirection = -1
-                                player.next()
-                            },
-                            modifier = Modifier.size(40.dp)
-                        ) {
-                            Icon(
-                                imageVector = IcSkipForward,
-                                contentDescription = stringResource(R.string.a11y_next),
-                                tint = BlexsyColors.TextPrimary,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
                     }
                 }
             }

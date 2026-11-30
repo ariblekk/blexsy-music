@@ -313,8 +313,9 @@ export interface AccountStats {
 export interface AccountSyncPayload {
   playlists: Playlist[];
   history: Track[];
-  favorites: Track[];
-  savedAlbums: AlbumSummary[];
+  favorites?: Track[] | null;
+  savedAlbums?: AlbumSummary[] | null;
+  followedArtists?: ArtistSummary[] | null;
   stats?: AccountStats | null;
 }
 
@@ -345,18 +346,9 @@ export interface AccountPlayerSnapshot {
   conflict: boolean;
 }
 
-export interface AccountRemoteCommand {
-  id: string;
-  commandType: string;
-  value?: unknown;
-  revision: number;
-  createdAt: number;
-}
-
 export interface AccountSseEvent {
   event: string;
   player?: AccountPlayerSnapshot | null;
-  commands: AccountRemoteCommand[];
 }
 
 export interface AppUpdateInfo {

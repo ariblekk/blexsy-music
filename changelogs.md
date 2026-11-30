@@ -6,6 +6,40 @@ Format berkas mengikuti prinsip [Keep a Changelog](https://keepachangelog.com/id
 
 ---
 
+## [1.0.8] - 2026-12-01
+
+### Added
+
+- **Catatan Perubahan di Pengaturan — Desktop & Android**: Menambahkan dialog riwayat pembaruan yang membaca `changelogs.md` yang sama; catatan dibundel bersama aplikasi agar tetap tersedia tanpa koneksi internet.
+- **Sinkronisasi Artis Favorit**: Menambahkan sinkronisasi artis melalui `/v1/me/artists`, termasuk pembaruan koleksi antarperangkat melalui SSE.
+- **Halaman Riwayat Android**: Memisahkan riwayat mendengarkan ke halaman tersendiri agar halaman Profil lebih fokus pada statistik dan pengelolaan akun.
+
+### Changed & Removed
+
+- **Satu Pemilik Pemutaran per Akun**: Desktop dan Android memeriksa ownership sebelum memulai audio dan melakukan transfer melalui `/v1/me/player/device` bila diperlukan. Membuka aplikasi atau berpindah tab tidak otomatis mengambil alih pemutaran. Pemeriksaan saat mulai audio membutuhkan koneksi server untuk pengguna yang masuk akun; koneksi terputus belum memaksa audio yang sudah berjalan berhenti.
+- **Penghapusan Remote Commands Lama**: Menghapus integrasi `/v1/me/player/commands` yang sudah dipensiunkan backend, sambil mempertahankan perpindahan perangkat dan sinkronisasi status pemutaran.
+- **Profil & MiniPlayer Android Lebih Ringkas**: Memindahkan edit profil dan keamanan akun ke sheet dari Profil, menempatkan Hapus Akun di bagian paling bawah, serta menghapus halaman akun dan kartu sinkronisasi yang duplikat. Bar MiniPlayer hanya menampilkan tombol play/pause dan perangkat terhubung; kontrol pemutar penuh dan gestur tetap tersedia.
+
+### Fixed & Improved
+
+- **Ownership, Konflik & SSE**: Audio lokal dijeda ketika ownership berpindah ke perangkat lain, termasuk pembatalan start yang masih tertunda. Pembaruan state tidak lagi mencoba merebut ownership lewat retry konflik; snapshot yang lebih lama diabaikan. Jalur mulai audio Android juga mencakup kontrol media sistem.
+- **Status & Pengelolaan Perangkat**: Menambahkan keterangan Diputar di perangkat lain, memperbaiki identitas Perangkat saat ini agar mengacu ke perangkat lokal, serta merapikan daftar perangkat Android dengan ikon, ukuran kartu selaras, menu ubah nama/hapus, konfirmasi penghapusan, dan daftar yang dapat digulir. Tombol play MiniPlayer Android membuka pemilih perangkat ketika pemutaran dimiliki perangkat lain.
+- **Sinkronisasi Koleksi Lebih Konsisten**: Snapshot cloud menjadi acuan koleksi yang dapat disinkronkan, tetap mempertahankan item khusus lokal dan data lokal ketika pengambilan koleksi gagal, serta menyebarkan perubahan koleksi melalui SSE.
+- **Beranda & Koleksi Android**: Menyamakan ID Disukai menjadi `liked-songs`, memperbaiki navigasi dan pembaruan detailnya, membuat Koleksi tidak bergantung pada loading Beranda, serta membersihkan parameter, skeleton, dan bagian UI yang tidak terpakai.
+- **Pengujian Regresi & Cleanup**: Menambah pemeriksaan keputusan ownership, jalur mulai audio, klasifikasi ikon perangkat, serta navigasi Beranda/Koleksi; membersihkan state dan callback yang sudah tidak digunakan pada kedua client.
+
+---
+
+## [1.0.7] - 2026-11-30
+
+### Fixed & Improved
+
+- **Desktop Audio Proxy Upstream Error Handling & Auto-Refresh**: Memperbaiki proxy audio lokal (`start_audio_proxy` di `src-tauri/src/innertube.rs`) agar tidak lagi mengubah status error upstream (`403`, `404`, `410`, dll.) menjadi `200 OK`, menambahkan `Cache-Control: no-store`, serta melakukan *re-resolve* URL stream otomatis satu kali apabila URL CDN `googlevideo.com` kedaluwarsa atau ditolak.
+- **Desktop Multi-Client InnerTube Stream Fallback**: Memperluas `resolve_direct_stream` di `src-tauri/src/innertube.rs` agar mencoba beberapa client InnerTube secara berurutan (`VISIONOS`, `IOS`, dan `ANDROID_VR` dengan `gl: "ID"`) beserta penyimpanan `User-Agent` per stream (`CachedStreamEntry`), serta menunggu singkat kesiapan `proxy_port` saat startup agar pemutaran awal tidak jatuh ke `direct_url` dan terblokir CORS.
+- **Desktop Playback Race Condition Guard & Auto-Retry**: Menambahkan `playbackRequestIdRef` di `loadAndPlayQueueIndex` (`src/App.tsx`) untuk membatalkan hasil resolve/play dari request yang sudah tertinggal saat user berpindah lagu dengan cepat dan mengabaikan `AbortError`, serta menambahkan handler `onError` pada `<audio>` dan `invalidatePrefetchCache` di `src/hooks/use-audio-engine.ts` untuk otomatis me-resolve ulang satu kali jika stream gagal dimuat.
+
+---
+
 ## [1.0.6] - 2026-11-29
 
 ### Added

@@ -3,13 +3,25 @@ import type {
   AccountSessionView,
   AccountSyncPayload,
   AlbumSummary,
+  ArtistSummary,
   LibrarySnapshot,
   Playlist,
   Track,
 } from "@/types";
 
+const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
 export function isCloudPlaylistId(id: string): boolean {
   return Boolean(id) && !id.startsWith("pl-") && !id.startsWith("sp-") && id !== "favorites";
+}
+
+export function isSpotifyCatalogId(id: string): boolean {
+  return SPOTIFY_ID_RE.test(id);
+}
+
+export function isSyncableTrackId(id: string): boolean {
+  return SPOTIFY_ID_RE.test(id) || YOUTUBE_ID_RE.test(id);
 }
 
 export function resolveAccountAvatarUrl(
@@ -41,21 +53,52 @@ export function mergeAccountLibrary(
     if (recent.length >= 40) break;
   }
 
-  const seenFavs = new Set<string>();
-  const favorites: Track[] = [];
-  for (const track of [...(cloud.favorites || []), ...local.favorites]) {
-    if (!track.id || seenFavs.has(track.id)) continue;
-    seenFavs.add(track.id);
-    favorites.push(track);
-  }
+  const favorites: Track[] =
+    cloud.favorites != null
+      ? (() => {
+          const seenFavs = new Set<string>();
+          const out: Track[] = [];
+          const localOnlyFavs = local.favorites.filter((t) => !isSyncableTrackId(t.id));
+          for (const track of [...cloud.favorites, ...localOnlyFavs]) {
+            if (!track.id || seenFavs.has(track.id)) continue;
+            seenFavs.add(track.id);
+            out.push(track);
+          }
+          return out;
+        })()
+      : local.favorites;
 
-  const seenAlbums = new Set<string>();
-  const saved_albums: AlbumSummary[] = [];
-  for (const alb of [...(cloud.savedAlbums || []), ...local.saved_albums]) {
-    if (!alb.id || seenAlbums.has(alb.id)) continue;
-    seenAlbums.add(alb.id);
-    saved_albums.push(alb);
-  }
+  const saved_albums: AlbumSummary[] =
+    cloud.savedAlbums != null
+      ? (() => {
+          const seenAlbums = new Set<string>();
+          const out: AlbumSummary[] = [];
+          const localOnlyAlbums = local.saved_albums.filter((a) => !isSpotifyCatalogId(a.id));
+          for (const alb of [...cloud.savedAlbums, ...localOnlyAlbums]) {
+            if (!alb.id || seenAlbums.has(alb.id)) continue;
+            seenAlbums.add(alb.id);
+            out.push(alb);
+          }
+          return out;
+        })()
+      : local.saved_albums;
+
+  const followed_artists: ArtistSummary[] =
+    cloud.followedArtists != null
+      ? (() => {
+          const seenArtists = new Set<string>();
+          const out: ArtistSummary[] = [];
+          const localOnlyArtists = (local.followed_artists || []).filter(
+            (a) => !isSpotifyCatalogId(a.id)
+          );
+          for (const art of [...cloud.followedArtists, ...localOnlyArtists]) {
+            if (!art.id || seenArtists.has(art.id)) continue;
+            seenArtists.add(art.id);
+            out.push(art);
+          }
+          return out;
+        })()
+      : local.followed_artists || [];
 
   const counts = { ...local.counts };
   for (const top of cloud.stats?.topTracks || []) {
@@ -70,6 +113,7 @@ export function mergeAccountLibrary(
     recent,
     favorites,
     saved_albums,
+    followed_artists,
     counts,
   };
 }
@@ -112,18 +156,19 @@ export function decideRemotePlaybackAction(params: {
   lastPushedRevision: number;
 }): RemotePlaybackAction {
   const { myDeviceId, isLocallyPlaying, prevSnapshot, nextSnapshot, lastPushedRevision } = params;
-  if (!myDeviceId || !nextSnapshot || !nextSnapshot.state) return "none";
-  if (nextSnapshot.revision <= lastPushedRevision) return "none";
+  if (!myDeviceId || !nextSnapshot) return "none";
+  if (prevSnapshot && nextSnapshot.revision < prevSnapshot.revision) return "none";
 
-  // Another device is actively playing -> pause this device so only one device plays at a time
+  // Ownership, not the remote playing flag, determines whether local audio must yield.
   if (
     isLocallyPlaying &&
     nextSnapshot.deviceId &&
-    nextSnapshot.deviceId !== myDeviceId &&
-    nextSnapshot.state.playing
+    nextSnapshot.deviceId !== myDeviceId
   ) {
     return "pause_yield";
   }
+
+  if (!nextSnapshot.state || nextSnapshot.revision <= lastPushedRevision) return "none";
 
   // Another device explicitly transferred active playback to this device -> start playing here
   if (

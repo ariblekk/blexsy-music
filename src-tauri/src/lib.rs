@@ -1515,6 +1515,30 @@ async fn account_remove_album(
 }
 
 #[tauri::command]
+async fn account_save_artist(
+    state: tauri::State<'_, AppState>,
+    artist: ArtistSummary,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.save_artist(&sess.token, &artist).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_remove_artist(
+    state: tauri::State<'_, AppState>,
+    artist_id: String,
+) -> Result<(), String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Ok(());
+    };
+    let res = state.account.remove_artist(&sess.token, &artist_id).await;
+    handle_account_result(&state, res)
+}
+
+#[tauri::command]
 async fn account_create_playlist(
     state: tauri::State<'_, AppState>,
     name: String,
@@ -1784,38 +1808,6 @@ async fn account_transfer_device(
     handle_account_result(&state, res)
 }
 
-#[tauri::command]
-async fn account_send_player_command(
-    state: tauri::State<'_, AppState>,
-    revision: i64,
-    command_type: String,
-    value: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    let Some(sess) = current_session_snapshot(&state) else {
-        return Err("Belum masuk ke akun.".into());
-    };
-    let res = state
-        .account
-        .send_player_command(&sess.token, revision, &command_type, value)
-        .await;
-    handle_account_result(&state, res)
-}
-
-#[tauri::command]
-async fn account_ack_player_command(
-    state: tauri::State<'_, AppState>,
-    command_id: String,
-) -> Result<(), String> {
-    let Some(sess) = current_session_snapshot(&state) else {
-        return Ok(());
-    };
-    let res = state
-        .account
-        .ack_player_command(&sess.token, &command_id)
-        .await;
-    handle_account_result(&state, res)
-}
-
 pub fn run() {
     let data_dir = resolve_data_dir();
     let settings_path = data_dir.join("desktop_settings.json");
@@ -1994,6 +1986,8 @@ pub fn run() {
             account_remove_favorite,
             account_save_album,
             account_remove_album,
+            account_save_artist,
+            account_remove_artist,
             account_create_playlist,
             account_rename_playlist,
             account_update_playlist,
@@ -2009,8 +2003,6 @@ pub fn run() {
             account_get_player,
             account_push_player,
             account_transfer_device,
-            account_send_player_command,
-            account_ack_player_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Blexsy Tauri application");

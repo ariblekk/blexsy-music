@@ -2,11 +2,7 @@ import React from "react";
 import {
   Laptop,
   MonitorSpeaker,
-  Pause,
-  Play,
   RefreshCw,
-  SkipBack,
-  SkipForward,
   Smartphone,
 } from "lucide-react";
 import { formatRelativeUnixTime } from "@/lib/account-sync";
@@ -25,7 +21,6 @@ interface DeviceConnectPopoverProps {
   onRefresh: () => void;
   onTransfer: (deviceId: string) => void;
   onResumeHere: () => void;
-  onSendCommand: (commandType: string, value?: unknown) => void;
   onOpenAccount: () => void;
   onClose: () => void;
 }
@@ -45,7 +40,6 @@ export const DeviceConnectPopover: React.FC<DeviceConnectPopoverProps> = ({
   onRefresh,
   onTransfer,
   onResumeHere,
-  onSendCommand,
   onOpenAccount,
   onClose,
 }) => {
@@ -122,30 +116,6 @@ export const DeviceConnectPopover: React.FC<DeviceConnectPopoverProps> = ({
                   {player.state.track.title} — {player.state.track.artist}
                 </div>
                 <div className="device-connect-remote-actions">
-                  <button
-                    className="icon-btn device-connect-ctrl-btn"
-                    onClick={() => onSendCommand("previous")}
-                    title="Sebelumnya"
-                    aria-label="Sebelumnya di perangkat aktif"
-                  >
-                    <SkipBack size={14} />
-                  </button>
-                  <button
-                    className="icon-btn device-connect-ctrl-btn is-primary"
-                    onClick={() => onSendCommand(player.state?.playing ? "pause" : "play")}
-                    title={player.state.playing ? "Jeda" : "Putar"}
-                    aria-label={player.state.playing ? "Jeda perangkat aktif" : "Putar di perangkat aktif"}
-                  >
-                    {player.state.playing ? <Pause size={14} /> : <Play size={14} />}
-                  </button>
-                  <button
-                    className="icon-btn device-connect-ctrl-btn"
-                    onClick={() => onSendCommand("next")}
-                    title="Berikutnya"
-                    aria-label="Berikutnya di perangkat aktif"
-                  >
-                    <SkipForward size={14} />
-                  </button>
                   <button
                     className="btn-primary device-connect-resume-btn"
                     onClick={() => {

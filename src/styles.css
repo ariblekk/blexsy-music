@@ -3677,19 +3677,6 @@ body, html {
   gap: 6px;
 }
 
-.device-connect-ctrl-btn {
-  width: 28px;
-  height: 28px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  color: #ffffff;
-}
-
-.device-connect-ctrl-btn.is-primary {
-  background: var(--primary);
-  color: #0b0b0d;
-}
-
 .device-connect-resume-btn {
   margin-left: auto;
   display: inline-flex;
