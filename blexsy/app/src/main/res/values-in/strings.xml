@@ -378,4 +378,9 @@
 
     <!-- Artist Details -->
     <string name="artist_subscribers">%1$s pelanggan</string>
+    <string name="artist_followers">%1$s pengikut</string>
+    <string name="artist_monthly_listeners">%1$s pendengar bulanan</string>
+    <string name="artist_follow">Ikuti</string>
+    <string name="artist_following">Diikuti</string>
+    <string name="artist_shuffle">Acak lagu populer</string>
 </resources>

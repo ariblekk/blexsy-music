@@ -11,8 +11,6 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
@@ -32,6 +30,23 @@ import kotlinx.serialization.json.put
 
 class ApiException(message: String, val statusCode: Int? = null) : Exception(message)
 
+internal fun parseBackendLyrics(payload: JsonObject): LyricsResult {
+    val value = payload["lyrics"]
+    if (value == null || value is kotlinx.serialization.json.JsonNull) return LyricsResult()
+    val lyrics = value.jsonObject
+    val kind = lyrics["kind"]?.jsonPrimitive?.contentOrNull
+    val source = lyrics["source"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "spotifree-rs"
+    if (kind == "instrumental" || lyrics["instrumental"]?.jsonPrimitive?.booleanOrNull == true) {
+        return LyricsResult(source = source)
+    }
+    require(kind == "synced" || kind == "plain") { "Unknown backend lyrics kind" }
+    val raw = if (kind == "synced") lyrics["synced"]?.jsonPrimitive?.contentOrNull else null
+    return LyricsResult(
+        lyrics = raw?.takeIf { it.isNotBlank() } ?: lyrics["plain"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        source = source
+    )
+}
+
 private const val TTL_CHART_MS = 24 * 60 * 60_000L // 1 day
 /** Spotify refreshes country charts a few times a day and serves them with a 15-minute max-age. */
 private const val TTL_SPOTIFY_CHART_MS = 60 * 60_000L // 1 hour
@@ -42,7 +57,7 @@ private const val HOME_SECTIONS_KEY = "home_sections:active"
 private const val TTL_RECENT_MS = 60_000L
 private const val TTL_CREDITS_MS = 7 * 24 * 60 * 60_000L
 private const val TTL_SUGGEST_MS = 24 * 60 * 60_000L
-private const val TTL_LYRICS_MS = 14 * 24 * 60 * 60_000L
+// Lyrics are fetched fresh so administrator edits appear on the next request.
 private val RECENT_SNAPSHOT_LIMITS = listOf(10, 20, 50)
 private const val SEARCH_ARTIST_LIMIT = 1
 
@@ -83,8 +98,7 @@ internal fun creditedArtists(
 /**
  * Catalog facade. Spotify ([SpotifyMetadata]) is the only metadata source: search, albums,
  * artists and playlists all resolve there, and nothing falls back to YouTube data. YouTube is
- * used for audio alone — [InnerTubeService.resolveStreamUrl] at play time. Lyrics and credits
- * still fan out to their own providers at the bottom of the file.
+ * used for audio alone — [InnerTubeService.resolveStreamUrl] at play time. Lyrics use the backend track endpoint; credits keep their existing resolution.
  */
 class BlexsyApiClient(
     private val cache: ApiCache? = null
@@ -330,23 +344,6 @@ class BlexsyApiClient(
             .lowercase()
     }
 
-    private fun isTitleMatch(target: String, candidate: String): Boolean {
-        val t1 = cleanTitleForMatch(target)
-        val t2 = cleanTitleForMatch(candidate)
-        if (t1.isEmpty() || t2.isEmpty()) return false
-        return t1 == t2 || t1.contains(t2) || t2.contains(t1)
-    }
-
-    private fun isArtistSimilar(target: String, candidate: String): Boolean {
-        val a1 = cleanTitleForMatch(target)
-        val a2 = cleanTitleForMatch(candidate)
-        if (a1.isEmpty() || a2.isEmpty()) return true
-        if (a1 == a2 || a1 in a2 || a2 in a1) return true
-        val t1 = target.lowercase().split(',', '&', '/', ' ').map { it.trim() }.filter { it.length > 2 }
-        val t2 = candidate.lowercase().split(',', '&', '/', ' ').map { it.trim() }.filter { it.length > 2 }
-        return t1.any { it in t2 } || t2.any { it in t1 }
-    }
-
     /** Loose "does this catalog name answer the query" test: normalized equality or containment. */
     internal fun queryMatchesName(query: String, name: String): Boolean {
         val q = cleanTitleForMatch(query)
@@ -356,495 +353,13 @@ class BlexsyApiClient(
     }
 
     suspend fun lyrics(track: Track): LyricsResult {
-        val cacheKey = "lyrics:${track.id.ifBlank { "${track.artist}:${track.title}" }}"
-        return try {
-            val jsonText = cachedText(cacheKey, TTL_LYRICS_MS) {
-                val res = fetchLyricsDirect(track)
-                if (res.lyrics.isNotBlank()) {
-                    json.encodeToString(LyricsResult.serializer(), res)
-                } else {
-                    throw ApiException("Lyrics not found")
-                }
-            }
-            json.decodeFromString(LyricsResult.serializer(), jsonText)
-        } catch (_: Exception) {
-            fetchLyricsDirect(track)
+        if (!track.id.isSpotifyCatalogId()) return LyricsResult()
+        val response = client.get("https://blexsy.blek.my.id/v1/track/${track.id}/lyrics")
+        if (!response.status.isSuccess()) {
+            throw ApiException("Gagal memuat lirik (HTTP ${response.status.value})", response.status.value)
         }
+        return parseBackendLyrics(json.parseToJsonElement(response.bodyAsText()).jsonObject)
     }
-
-    // ponytail: BitChord-aligned lyrics engine racing syllable-synced providers. Ceiling: 4 parallel jobs.
-    private suspend fun fetchLyricsDirect(track: Track): LyricsResult = coroutineScope {
-        val rawTitle = track.displayTitle.trim()
-        val title = cleanForLyricsSearch(rawTitle)
-        val artist = track.artist.removeSuffix(" - Topic").trim()
-        val trackSec = ((track.durationMs ?: 0L) / 1000L).takeIf { it > 0 }
-
-        val biniDeferred = async { fetchBiniLyrics(title, artist, trackSec) }
-        val lrcRedDeferred = async { fetchLrcRed(title, artist, trackSec) }
-        val betterDeferred = async { fetchBetterLyrics(title, artist, trackSec) }
-        val lyricsPlusDeferred = async { fetchLyricsPlus(title, artist) }
-
-        val wordSources = listOf(biniDeferred, lrcRedDeferred, betterDeferred, lyricsPlusDeferred)
-        var fallbackLineSynced: LyricsResult? = null
-
-        for (job in wordSources) {
-            val result = job.await() ?: continue
-            if (result.hasWordSync) {
-                wordSources.forEach { it.cancel() }
-                return@coroutineScope result
-            }
-            if (fallbackLineSynced == null && result.isSynced) {
-                fallbackLineSynced = result
-            }
-        }
-
-        if (fallbackLineSynced != null) {
-            return@coroutineScope fallbackLineSynced
-        }
-
-        fetchFallbackLyrics(track, title, artist, trackSec)
-    }
-
-    private suspend fun fetchBiniLyrics(title: String, artist: String, trackSec: Long?): LyricsResult? {
-        try {
-            val res = client.get("https://lyrics-api.binimum.org/") {
-                url {
-                    parameters.append("track", title)
-                    if (artist.isNotBlank()) parameters.append("artist", artist)
-                    if (trackSec != null) parameters.append("duration", trackSec.toString())
-                }
-                header(HttpHeaders.UserAgent, "Blexsy/1.0 (+https://blek.my.id)")
-                timeout { requestTimeoutMillis = 4000 }
-            }
-            if (!res.status.isSuccess()) return null
-            val body = res.bodyAsText()
-            val obj = json.parseToJsonElement(body).jsonObject
-            val results = obj["results"]?.jsonArray ?: return null
-
-            val validHits = results.mapNotNull { it as? JsonObject }.filter { hit ->
-                val hitArtist = hit["artist_name"]?.jsonPrimitive?.content.orEmpty()
-                isArtistSimilar(artist, hitArtist)
-            }.sortedWith(
-                compareByDescending<JsonObject> {
-                    it["timing_type"]?.jsonPrimitive?.content == "word"
-                }.thenBy {
-                    val d = it["duration"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
-                    if (trackSec != null && d > 0) kotlin.math.abs(d - trackSec.toDouble()) else 0.0
-                }
-            )
-
-            for (hit in validHits.take(2)) {
-                val lyricsUrl = hit["lyricsUrl"]?.jsonPrimitive?.content
-                if (!lyricsUrl.isNullOrBlank()) {
-                    val docRes = client.get(lyricsUrl) { timeout { requestTimeoutMillis = 4000 } }
-                    if (docRes.status.isSuccess()) {
-                        val text = docRes.bodyAsText().trim()
-                        if (text.isNotBlank()) return LyricsResult(lyrics = text, source = "BiniLyrics")
-                    }
-                }
-                val isrc = hit["isrc"]?.jsonPrimitive?.content ?: hit["id"]?.jsonPrimitive?.content
-                if (!isrc.isNullOrBlank()) {
-                    for (ext in listOf("ttml", "lrc")) {
-                        val docRes = client.get("https://lrc.red/s/$isrc.$ext") { timeout { requestTimeoutMillis = 3500 } }
-                        if (docRes.status.isSuccess()) {
-                            val text = docRes.bodyAsText().trim()
-                            if (text.isNotBlank()) return LyricsResult(lyrics = text, source = "BiniLyrics")
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return null
-    }
-
-    private suspend fun fetchLrcRed(title: String, artist: String, trackSec: Long?): LyricsResult? {
-        try {
-            val query = if (artist.isNotBlank()) "$title $artist" else title
-            val res = client.get("https://lrc.red/search.json") {
-                url { parameters.append("q", query) }
-                header(HttpHeaders.UserAgent, "Blexsy/1.0 (+https://blek.my.id)")
-                timeout { requestTimeoutMillis = 4000 }
-            }
-            if (!res.status.isSuccess()) return null
-            val body = res.bodyAsText()
-            val payload = json.parseToJsonElement(body).jsonObject
-            val hits = payload["hits"]?.jsonArray ?: return null
-
-            for (hit in hits.take(5).mapNotNull { it as? JsonObject }) {
-                val hitTitle = hit["title"]?.jsonPrimitive?.content ?: hit["name"]?.jsonPrimitive?.content.orEmpty()
-                val hitArtist = hit["artist"]?.jsonPrimitive?.content.orEmpty()
-                val hitDuration = hit["duration"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: 0.0
-                if (trackSec != null && hitDuration > 0 && kotlin.math.abs(hitDuration - trackSec.toDouble()) > 8.0) {
-                    continue
-                }
-                if (!isTitleMatch(title, hitTitle) || !isArtistSimilar(artist, hitArtist)) {
-                    continue
-                }
-                val isrc = hit["isrc"]?.jsonPrimitive?.content
-                if (!isrc.isNullOrBlank()) {
-                    for (ext in listOf("ttml", "lrc")) {
-                        val lrcRes = client.get("https://lrc.red/s/$isrc.$ext") {
-                            header(HttpHeaders.UserAgent, "Blexsy/1.0 (+https://blek.my.id)")
-                            timeout { requestTimeoutMillis = 3500 }
-                        }
-                        if (lrcRes.status.isSuccess()) {
-                            val text = lrcRes.bodyAsText().trim()
-                            if (text.isNotBlank()) return LyricsResult(lyrics = text, source = "lrc.red")
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return null
-    }
-
-    private suspend fun fetchBetterLyrics(title: String, artist: String, trackSec: Long?): LyricsResult? {
-        for ((endpoint, provName) in listOf(
-            "https://lyrics-api.boidu.dev/getLyrics" to "BetterLyrics",
-            "https://lyrics-api.boidu.dev/qq/getLyrics" to "BetterLyrics Portato"
-        )) {
-            try {
-                val res = client.get(endpoint) {
-                    url {
-                        parameters.append("s", title)
-                        if (artist.isNotBlank()) parameters.append("a", artist)
-                        if (trackSec != null) parameters.append("d", trackSec.toString())
-                    }
-                    timeout { requestTimeoutMillis = 4000 }
-                }
-                if (res.status.isSuccess()) {
-                    val text = res.bodyAsText().trim()
-                    if (text.isNotBlank() && !text.startsWith("<!DOCTYPE") && !text.contains("error", ignoreCase = true)) {
-                        val parsedText = try {
-                            val jsonElem = json.parseToJsonElement(text)
-                            if (jsonElem is JsonObject) {
-                                jsonElem["lyrics"]?.jsonPrimitive?.content ?: jsonElem["ttml"]?.jsonPrimitive?.content
-                            } else text
-                        } catch (_: Exception) { text }
-                        if (!parsedText.isNullOrBlank()) {
-                            return LyricsResult(lyrics = parsedText, source = provName)
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        return null
-    }
-
-    private suspend fun fetchLyricsPlus(title: String, artist: String): LyricsResult? {
-        val mirrors = listOf(
-            "https://lyricsplus.binimum.org",
-            "https://lyricsplus.prjktla.my.id",
-            "https://lyricsplus.atomix.one",
-            "https://lyricsplus.prjktla.workers.dev",
-            "https://lyricsplus-seven.vercel.app"
-        )
-        for (mirror in mirrors) {
-            try {
-                val res = client.get("$mirror/v2/lyrics/get") {
-                    url {
-                        parameters.append("title", title)
-                        if (artist.isNotBlank()) parameters.append("artist", artist)
-                    }
-                    timeout { requestTimeoutMillis = 3500 }
-                }
-                if (res.status.isSuccess()) {
-                    val body = res.bodyAsText()
-                    val obj = json.parseToJsonElement(body).jsonObject
-                    val lyricsArr = obj["lyrics"]?.jsonArray
-                    if (lyricsArr != null && lyricsArr.isNotEmpty()) {
-                        val sb = StringBuilder()
-                        for (line in lyricsArr) {
-                            val lo = line.jsonObject
-                            val time = lo["time"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
-                            val textLine = lo["text"]?.jsonPrimitive?.content.orEmpty()
-                            val syllabus = lo["syllabus"]?.jsonArray
-                            if (syllabus != null && syllabus.isNotEmpty()) {
-                                val m = (time / 60000) % 60
-                                val s = (time / 1000) % 60
-                                val ms = (time % 1000) / 10
-                                sb.append(String.format(java.util.Locale.US, "[%02d:%02d.%02d]", m, s, ms))
-                                for (sy in syllabus) {
-                                    val so = sy.jsonObject
-                                    val st = so["time"]?.jsonPrimitive?.content?.toLongOrNull() ?: time
-                                    val stx = so["text"]?.jsonPrimitive?.content.orEmpty()
-                                    val sm = (st / 60000) % 60
-                                    val ss = (st / 1000) % 60
-                                    val sms = (st % 1000) / 10
-                                    sb.append(String.format(java.util.Locale.US, "<%02d:%02d.%02d>%s", sm, ss, sms, stx))
-                                }
-                                sb.append('\n')
-                            } else if (textLine.isNotBlank()) {
-                                val m = (time / 60000) % 60
-                                val s = (time / 1000) % 60
-                                val ms = (time % 1000) / 10
-                                sb.append(String.format(java.util.Locale.US, "[%02d:%02d.%02d] %s\n", m, s, ms, textLine))
-                            }
-                        }
-                        val converted = sb.toString().trim()
-                        if (converted.isNotBlank()) {
-                            return LyricsResult(lyrics = converted, source = "LyricsPlus")
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        return null
-    }
-
-    private suspend fun fetchFallbackLyrics(
-        track: Track,
-        title: String,
-        artist: String,
-        trackSec: Long?
-    ): LyricsResult {
-        // 0. LRCLIB (open-source synced lyrics direct)
-        val lrclib = InnerTubeService.getLyrics(title, artist, track.durationMs)
-        if (lrclib != null && lrclib.lyrics.isNotBlank()) {
-            return lrclib
-        }
-
-        // 1. Unison
-        try {
-            val res = client.get("https://unison.boidu.dev/lyrics") {
-                url {
-                    parameters.append("song", title)
-                    if (artist.isNotBlank()) parameters.append("artist", artist)
-                    if (trackSec != null) parameters.append("duration", trackSec.toString())
-                }
-                timeout { requestTimeoutMillis = 4000 }
-            }
-            if (res.status.isSuccess()) {
-                val body = res.bodyAsText()
-                val obj = json.parseToJsonElement(body).jsonObject
-                val dataObj = obj["data"]?.jsonObject
-                val lyricsText = dataObj?.get("lyrics")?.jsonPrimitive?.content
-                if (!lyricsText.isNullOrBlank()) {
-                    return LyricsResult(lyrics = lyricsText, source = "Unison")
-                }
-            }
-        } catch (_: Exception) {}
-
-        // 2. SimpMusic (via YouTube videoId)
-        val ytid = track.youtubeId
-        if (!ytid.isNullOrBlank()) {
-            try {
-                val res = client.get("https://api-lyrics.simpmusic.org/v1/$ytid") {
-                    timeout { requestTimeoutMillis = 4000 }
-                }
-                if (res.status.isSuccess()) {
-                    val body = res.bodyAsText()
-                    val obj = json.parseToJsonElement(body).jsonObject
-                    val arr = obj["data"]?.jsonArray
-                    val bestItem = arr?.mapNotNull { it as? JsonObject }?.minByOrNull {
-                        val d = it["duration"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
-                        kotlin.math.abs(d - (trackSec ?: 0L))
-                    }
-                    val richSync = bestItem?.get("richSyncLyrics")?.jsonPrimitive?.content
-                    val synced = bestItem?.get("syncedLyrics")?.jsonPrimitive?.content
-                    val result = richSync?.takeIf { it.isNotBlank() } ?: synced?.takeIf { it.isNotBlank() }
-                    if (!result.isNullOrBlank()) {
-                        return LyricsResult(lyrics = result, source = "SimpMusic")
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-
-        // 3. KuGou (Line-synced LRC)
-        try {
-            val keyword = if (artist.isNotBlank()) "$title - $artist" else title
-            val songRes = client.get("https://mobileservice.kugou.com/api/v3/search/song") {
-                url {
-                    parameters.append("version", "9108")
-                    parameters.append("plat", "0")
-                    parameters.append("pagesize", "5")
-                    parameters.append("showtype", "0")
-                    parameters.append("keyword", keyword)
-                }
-                timeout { requestTimeoutMillis = 4000 }
-            }
-            if (songRes.status.isSuccess()) {
-                val songObj = json.parseToJsonElement(songRes.bodyAsText()).jsonObject
-                val infoArr = songObj["data"]?.jsonObject?.get("info")?.jsonArray
-                val hashes = infoArr?.mapNotNull { it as? JsonObject }
-                    ?.filter {
-                        if (trackSec == null) true
-                        else {
-                            val d = it["duration"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
-                            kotlin.math.abs(d - trackSec.toInt()) <= 8
-                        }
-                    }
-                    ?.sortedBy {
-                        val d = it["duration"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
-                        if (trackSec != null) kotlin.math.abs(d - trackSec.toInt()) else 0
-                    }
-                    ?.mapNotNull { it["hash"]?.jsonPrimitive?.content }
-                    .orEmpty()
-
-                for (hash in hashes.take(2)) {
-                    val lrcSearchRes = client.get("https://lyrics.kugou.com/search") {
-                        url {
-                            parameters.append("ver", "1")
-                            parameters.append("man", "yes")
-                            parameters.append("client", "pc")
-                            parameters.append("hash", hash)
-                        }
-                        timeout { requestTimeoutMillis = 4000 }
-                    }
-                    if (lrcSearchRes.status.isSuccess()) {
-                        val searchObj = json.parseToJsonElement(lrcSearchRes.bodyAsText()).jsonObject
-                        val candidate = searchObj["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                        val candId = candidate?.get("id")?.jsonPrimitive?.content
-                        val accessKey = candidate?.get("accesskey")?.jsonPrimitive?.content
-                        if (!candId.isNullOrBlank() && !accessKey.isNullOrBlank()) {
-                            val dlRes = client.get("https://lyrics.kugou.com/download") {
-                                url {
-                                    parameters.append("fmt", "lrc")
-                                    parameters.append("charset", "utf8")
-                                    parameters.append("client", "pc")
-                                    parameters.append("ver", "1")
-                                    parameters.append("id", candId)
-                                    parameters.append("accesskey", accessKey)
-                                }
-                                timeout { requestTimeoutMillis = 4000 }
-                            }
-                            if (dlRes.status.isSuccess()) {
-                                val dlObj = json.parseToJsonElement(dlRes.bodyAsText()).jsonObject
-                                val b64 = dlObj["content"]?.jsonPrimitive?.content
-                                if (!b64.isNullOrBlank()) {
-                                    val bytes = try {
-                                        android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                                    } catch (_: Throwable) {
-                                        java.util.Base64.getDecoder().decode(b64)
-                                    }
-                                    val decoded = String(bytes, Charsets.UTF_8).trim()
-                                    if (decoded.isNotBlank() && !decoded.contains("纯音乐")) {
-                                        val cleaned = stripKugouCredits(decoded)
-                                        if (cleaned.isNotBlank()) {
-                                            return LyricsResult(lyrics = cleaned, source = "KuGou")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-
-        // 4. LRCLIB (Line-synced fallback)
-        try {
-            val res = client.get("https://lrclib.net/api/get") {
-                url {
-                    parameters.append("track_name", title)
-                    if (artist.isNotBlank()) parameters.append("artist_name", artist)
-                }
-                header(HttpHeaders.UserAgent, "Blexsy/1.0 (+https://blek.my.id)")
-                timeout { requestTimeoutMillis = 4000 }
-            }
-            if (res.status.isSuccess()) {
-                val body = res.bodyAsText()
-                val obj = json.parseToJsonElement(body).jsonObject
-                val synced = obj["syncedLyrics"]?.jsonPrimitive?.content
-                val plain = obj["plainLyrics"]?.jsonPrimitive?.content
-                val lyricsText = synced?.takeIf { it.isNotBlank() } ?: plain?.takeIf { it.isNotBlank() } ?: ""
-                if (lyricsText.isNotBlank()) {
-                    return LyricsResult(lyrics = lyricsText, source = "LRCLIB")
-                }
-            }
-            try {
-                val sres = client.get("https://lrclib.net/api/search") {
-                    url {
-                        parameters.append("track_name", title)
-                        if (artist.isNotBlank()) parameters.append("artist_name", artist)
-                    }
-                    header(HttpHeaders.UserAgent, "Blexsy/1.0 (+https://blek.my.id)")
-                    timeout { requestTimeoutMillis = 4000 }
-                }
-                if (sres.status.isSuccess()) {
-                    val sbody = sres.bodyAsText()
-                    val arr = json.parseToJsonElement(sbody).jsonArray
-                    for (item in arr) {
-                        val obj2 = item.jsonObject
-                        val synced = obj2["syncedLyrics"]?.jsonPrimitive?.content
-                        val plain = obj2["plainLyrics"]?.jsonPrimitive?.content
-                        val lyricsText = synced?.takeIf { it.isNotBlank() } ?: plain?.takeIf { it.isNotBlank() } ?: ""
-                        if (lyricsText.isNotBlank()) {
-                            return LyricsResult(lyrics = lyricsText, source = "LRCLIB")
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-        } catch (_: Exception) {}
-
-        // 5. Genius (Plain text fallback)
-        try {
-            val q = if (artist.isNotBlank()) "$title $artist" else title
-            val res = client.get("https://genius.com/api/search/multi") {
-                url { parameters.append("q", q) }
-                header(HttpHeaders.UserAgent, "Mozilla/5.0")
-                timeout { requestTimeoutMillis = 4000 }
-            }
-            if (res.status.isSuccess()) {
-                val root = json.parseToJsonElement(res.bodyAsText()).jsonObject
-                val sections = root["response"]?.jsonObject?.get("sections")?.jsonArray
-                val songSection = sections?.mapNotNull { it as? JsonObject }?.firstOrNull {
-                    it["type"]?.jsonPrimitive?.content == "song"
-                }
-                val hits = songSection?.get("hits")?.jsonArray
-                val songPath = hits?.firstOrNull()?.jsonObject?.get("result")?.jsonObject?.get("path")?.jsonPrimitive?.content
-                if (!songPath.isNullOrBlank()) {
-                    val htmlRes = client.get("https://genius.com$songPath") {
-                        header(HttpHeaders.UserAgent, "Mozilla/5.0")
-                        timeout { requestTimeoutMillis = 4000 }
-                    }
-                    if (htmlRes.status.isSuccess()) {
-                        val html = htmlRes.bodyAsText()
-                        val containerRegex = Regex("""<div[^>]*data-lyrics-container="true"[^>]*>(.*?)</div>""", RegexOption.DOT_MATCHES_ALL)
-                        val containers = containerRegex.findAll(html).map { it.groupValues[1] }.toList()
-                        if (containers.isNotEmpty()) {
-                            val plainLyrics = containers.joinToString("\n")
-                                .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
-                                .replace(Regex("""<[^>]+>"""), "")
-                                .replace("&amp;", "&")
-                                .replace("&quot;", "\"")
-                                .replace("&#39;", "'")
-                                .replace("&apos;", "'")
-                                .trim()
-                            if (plainLyrics.isNotBlank()) {
-                                return LyricsResult(lyrics = plainLyrics, source = "Genius")
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-
-        return LyricsResult(lyrics = "", source = "Blexsy")
-    }
-
-    private fun stripKugouCredits(lrc: String): String {
-        val lines = lrc.lines().filter { it.trim().startsWith("[") }
-        if (lines.isEmpty()) return lrc
-        val creditRegex = Regex(""".+\][^[]+[:：].+""")
-        var headCut = 0
-        for (i in minOf(30, lines.lastIndex) downTo 0) {
-            if (creditRegex.matches(lines[i])) {
-                headCut = i + 1
-                break
-            }
-        }
-        val body = lines.drop(headCut)
-        var tailCut = 0
-        for (i in 0..minOf(30, body.lastIndex)) {
-            if (creditRegex.matches(body[body.lastIndex - i])) {
-                tailCut = i + 1
-                break
-            }
-        }
-        return body.dropLast(tailCut).joinToString("\n")
-    }
-
     suspend fun searchSuggest(query: String): List<String> {
         val q = query.trim()
         if (q.length < 2) return emptyList()

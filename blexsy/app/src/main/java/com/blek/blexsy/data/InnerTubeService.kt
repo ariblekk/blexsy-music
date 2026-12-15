@@ -100,6 +100,10 @@ object InnerTubeService {
 
     private val videoIdCache = ConcurrentHashMap<String, String>()
     private val atvVideoIds = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    // Resolved audio URLs are short-lived (YouTube signs them with an expiry), so cache briefly.
+    // This makes a device handoff cheap: URL was resolved while this device was only mirroring.
+    private val streamUrlCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    private const val STREAM_URL_TTL_MS = 5 * 60 * 1000L
 
     suspend fun getVisitorData(context: Context? = null): String = withContext(Dispatchers.IO) {
         cachedVisitorData?.let { return@withContext it }
@@ -204,6 +208,10 @@ object InnerTubeService {
         track: Track,
         audioQuality: String = "high"
     ): String? = withContext(Dispatchers.IO) {
+        val cachedUrl = streamUrlCache[streamCacheKey(track, audioQuality)]
+        if (cachedUrl != null && System.currentTimeMillis() - cachedUrl.second < STREAM_URL_TTL_MS) {
+            return@withContext cachedUrl.first
+        }
         val directYtId = track.youtubeId?.takeIf { it.isNotBlank() && it.length == 11 && atvVideoIds.contains(it) }
         val idToUse = if (directYtId != null) {
             directYtId
@@ -224,12 +232,17 @@ object InnerTubeService {
             }
         }
 
-        if (idToUse != null) {
-            resolveStreamUrl(context, idToUse, audioQuality)
-        } else {
-            null
+        if (idToUse == null) return@withContext null
+        val url = resolveStreamUrl(context, idToUse, audioQuality) ?: return@withContext null
+        streamUrlCache[streamCacheKey(track, audioQuality)] = url to System.currentTimeMillis()
+        if (streamUrlCache.size > 12) {
+            streamUrlCache.entries.minByOrNull { it.value.second }?.let { streamUrlCache.remove(it.key) }
         }
+        url
     }
+
+    private fun streamCacheKey(track: Track, audioQuality: String): String =
+        "${track.id}|${track.youtubeId.orEmpty()}|${track.displayTitle}|${track.artist}|$audioQuality".lowercase()
 
     fun cachedVideoIdFor(track: Track): String? {
         val cacheKey = "${track.displayTitle}|${track.artist}".lowercase()
@@ -480,34 +493,6 @@ object InnerTubeService {
             Pair(tracks, nextContinuation)
         } catch (_: Exception) {
             Pair(emptyList(), null)
-        }
-    }
-
-    /**
-     * Direct LRC lyrics fetch from LRCLIB (open source, synced lyrics).
-     */
-    suspend fun getLyrics(title: String, artist: String, durationMs: Long? = null): LyricsResult? = withContext(Dispatchers.IO) {
-        val cleanTitle = cleanTrackTitle(title)
-        val cleanArtist = cleanArtist(artist)
-        val durSec = if (durationMs != null && durationMs > 0) durationMs / 1000 else null
-
-        val url = "https://lrclib.net/api/get?track_name=${cleanTitle.encodeURLQueryComponent()}&artist_name=${cleanArtist.encodeURLQueryComponent()}" +
-                (if (durSec != null) "&duration=$durSec" else "")
-
-        try {
-            val res: HttpResponse = client.get(url) {
-                header("User-Agent", "Blexsy/1.0 (+https://blexsy.my.id)")
-            }
-            if (!res.status.isSuccess()) return@withContext null
-            val obj = json.parseToJsonElement(res.bodyAsText()).jsonObject
-            val synced = obj["syncedLyrics"]?.jsonPrimitive?.content
-            val plain = obj["plainLyrics"]?.jsonPrimitive?.content
-            val lrc = synced ?: plain
-            if (!lrc.isNullOrBlank()) {
-                LyricsResult(lyrics = lrc, source = "LRCLIB")
-            } else null
-        } catch (_: Exception) {
-            null
         }
     }
 

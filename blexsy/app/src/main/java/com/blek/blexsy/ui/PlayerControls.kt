@@ -9,9 +9,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,8 +22,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.FilledTonalToggleButton
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -32,10 +35,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
@@ -169,7 +174,7 @@ internal fun PlayerControls(
                     Icon(
                         imageVector = if (repeatMode == PlaybackRepeatMode.ONE) IcRepeatOnce else IcRepeat,
                         contentDescription = stringResource(R.string.a11y_repeat),
-                        tint = if (repeatMode != PlaybackRepeatMode.OFF) BlexsyColors.Primary else BlexsyColors.TextSecondary,
+                        tint = if (repeatMode != PlaybackRepeatMode.OFF) BlexsyColors.Primary else BlexsyColors.TextPrimary,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -215,7 +220,7 @@ internal fun PlayerControls(
                     Icon(
                         imageVector = IcTimer,
                         contentDescription = stringResource(R.string.player_sleep_timer),
-                        tint = if (SleepTimer.isActive) BlexsyColors.Primary else BlexsyColors.TextSecondary,
+                        tint = if (SleepTimer.isActive) BlexsyColors.Primary else BlexsyColors.TextPrimary,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -231,52 +236,96 @@ internal fun PlayerControls(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Material 3 Expressive: connected toggle button group with shape morphing
+            // Bottom row: connect-to-device on the left, icon-only lyrics / queue toggles on the right.
             Row(
-                horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FilledTonalToggleButton(
-                    checked = showLyrics,
-                    onCheckedChange = {
+                val openDeviceConnect = LocalOpenDeviceConnect.current
+                if (openDeviceConnect != null) {
+                    IconButton(onClick = {
                         haptic.click()
-                        onShowLyricsChange(it)
-                        onShowControls()
-                        if (it) onShowQueueChange(false)
-                    },
-                    shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
-                    icon = {
+                        openDeviceConnect()
+                    }) {
                         Icon(
-                            imageVector = IcSubtitles,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            imageVector = IcMonitorSpeaker,
+                            contentDescription = "Hubungkan ke perangkat",
+                            tint = BlexsyColors.TextSecondary,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
-                ) {
-                    Text(stringResource(R.string.player_lyrics))
+                } else {
+                    Spacer(modifier = Modifier.size(48.dp))
                 }
 
-                FilledTonalToggleButton(
-                    checked = showQueue,
-                    onCheckedChange = {
-                        haptic.click()
-                        onShowQueueChange(it)
-                        onShowControls()
-                        if (it) onShowLyricsChange(false)
-                    },
-                    shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
-                    icon = {
-                        Icon(
-                            imageVector = IcQueue,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                // Frosted pill groups both toggles; the active one fills with the accent colour.
+                Box(
+                    modifier = Modifier.frostedGlass(
+                        shape = RoundedCornerShape(50),
+                        topAlpha = 0.16f,
+                        bottomAlpha = 0.10f,
+                        borderAlpha = 0.22f
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GlassMediaToggle(
+                            checked = showLyrics,
+                            icon = IcSubtitles,
+                            contentDescription = stringResource(R.string.player_lyrics),
+                            onClick = {
+                                haptic.click()
+                                val next = !showLyrics
+                                onShowLyricsChange(next)
+                                onShowControls()
+                                if (next) onShowQueueChange(false)
+                            }
+                        )
+
+                        GlassMediaToggle(
+                            checked = showQueue,
+                            icon = IcQueue,
+                            contentDescription = stringResource(R.string.player_queue),
+                            onClick = {
+                                haptic.click()
+                                val next = !showQueue
+                                onShowQueueChange(next)
+                                onShowControls()
+                                if (next) onShowLyricsChange(false)
+                            }
                         )
                     }
-                ) {
-                    Text(stringResource(R.string.player_queue))
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GlassMediaToggle(
+    checked: Boolean,
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(if (checked) BlexsyColors.Primary else Color.Transparent)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (checked) BlexsyColors.OnPrimary else BlexsyColors.TextPrimary,
+            modifier = Modifier.size(19.dp)
+        )
     }
 }
 

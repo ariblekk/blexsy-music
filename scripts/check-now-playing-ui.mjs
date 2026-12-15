@@ -8,6 +8,16 @@ const require = createRequire(import.meta.url);
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const app = read("../src/App.tsx");
 const css = read("../src/styles.css");
+for (const path of ["../src/App.tsx", "../src/pages/profile-page.tsx", "../index.html"]) {
+  const source = read(path);
+  assert(source.includes('"/desktop-icon.png"') && !source.includes('"/icon.png"'), `${path} must use the new desktop brand icon`);
+}
+const tauriConfig = JSON.parse(read("../src-tauri/tauri.conf.json"));
+assert(tauriConfig.bundle.icon.includes("icons/128x128.png"), "Native icon must come from the regenerated desktop icon set");
+const nativeApp = read("../src-tauri/src/lib.rs");
+assert(nativeApp.includes('Image::from_bytes(include_bytes!("../icons/128x128.png"))?'), "Native app must embed the new desktop icon");
+assert(nativeApp.includes("window.set_icon(app_icon.clone())?"), "Windows title bar must explicitly use the new icon");
+assert(/TrayIconBuilder::with_id\("main-tray"\)\s*\.icon\(app_icon\)/.test(nativeApp), "Tray must share the title bar icon");
 assert(!app.includes("requestAnimationFrame"), "App must not own karaoke frame updates");
 assert(css.includes("prefers-reduced-motion: reduce"));
 assert(/\.np-cover-art\s*\{[^}]*box-shadow: none/s.test(css));
@@ -179,6 +189,7 @@ assert(!/\.bottom-(bar|volume)-slider:hover\s*>\s*span:first-child\s*\{[^}]*heig
 assert(/\.right-dock-lyrics-preview\s*\{[^}]*overflow-anchor:\s*none;/s.test(css), "RightDock lyrics preview must disable scroll anchoring");
 assert(/\.right-dock-preview-lines\s*\{[^}]*height:\s*\d+px;[^}]*overflow:\s*hidden;/s.test(css), "RightDock lyrics preview lines must keep fixed height to prevent scroll jump");
 assert(/\.bottom-bar-slider\s+\[role="slider"\],\s*\.bottom-volume-slider\s+\[role="slider"\]\s*\{[^}]*opacity:\s*0/s.test(css), "Progress & volume sliders must hide thumb circle");
+assert(app.includes("const barTrack = isRemoteDeviceActive ? accountPlayer?.state?.track : currentTrack") && app.includes("{barTrack && (") && app.includes("{barTrack.title}") && app.includes("src={barTrack.image}"), "Bottom bar must show the remote owner's track even without a local track");
 assert(app.includes("bottom-progress-slider"), "Bottom track progress must use draggable Slider");
 assert(app.includes('orientation="vertical"') && app.includes("bottom-volume-popover"), "Bottom volume must use vertical hover popover slider");
 assert(!css.includes(".bottom-bar-secondary"), "Bottom player bar must not hide controls via responsive shrink rules");

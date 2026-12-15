@@ -16,9 +16,9 @@ import com.blek.blexsy.R
  * - [HeadingFont]  hero / section / display titles
  * - [SansFont]     every other piece of UI text
  * - [LyricsFont]   synced & plain lyrics presentation
- * - [MonoFont]     numeric text (durations, ranks, counters, equalizer values)
+ * - [MonoFont]     technical numeric text (timestamps, timer / equalizer values)
  */
-val HeadingFont: FontFamily = headingFamily()
+val HeadingFont: FontFamily = sfProDisplayFamily()
 val SansFont: FontFamily = sfProFamily()
 val LyricsFont: FontFamily = sfProDisplayFamily()
 val MonoFont: FontFamily = variableFamily(R.font.jetbrainsmono_variable)
@@ -30,12 +30,6 @@ private fun variableWeights(): List<Pair<Int, FontWeight>> = listOf(
     600 to FontWeight.SemiBold,
     700 to FontWeight.Bold,
     800 to FontWeight.ExtraBold
-)
-
-/** Heading face: Deezer's display cut. Swap the two ids here to change the heading typeface. */
-private fun headingFamily(): FontFamily = FontFamily(
-    Font(R.font.deezer_bold, FontWeight.Bold),
-    Font(R.font.deezer_extrabold, FontWeight.ExtraBold)
 )
 
 /** Apple San Francisco Pro Text family (Regular 400 through Heavy 800). */

@@ -15,6 +15,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.toShape
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -303,12 +308,40 @@ fun BrowseSkeleton() {
     }
 }
 
-/** Loading state for the profile tab content below the fixed header. */
+/** Mirrors the compact, joined listening-stats capsule, not the old track list. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ProfileListSkeleton() {
-    Column(modifier = Modifier.fillMaxWidth().loadingSemantics()) {
-        repeat(6) {
-            SkeletonTrackRow(artworkSize = 48.dp)
+    val artistShape = MaterialShapes.Cookie4Sided.toShape()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(BlexsyColors.Surface)
+            .height(IntrinsicSize.Min)
+            .loadingSemantics()
+    ) {
+        Column(
+            modifier = Modifier.weight(1f).fillMaxHeight().background(BlexsyColors.Surface).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SkeletonBox(modifier = Modifier.width(100.dp).height(20.dp), shape = CircleShape)
+            SkeletonLine(modifier = Modifier.width(84.dp), height = 16.dp)
+            SkeletonLine(modifier = Modifier.width(70.dp), height = 34.dp)
+            SkeletonBox(modifier = Modifier.width(120.dp).height(22.dp))
+        }
+        Column(
+            modifier = Modifier.weight(1f).fillMaxHeight().background(Color.White).padding(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(Modifier.fillMaxWidth()) {
+                SkeletonBox(modifier = Modifier.width(84.dp).height(20.dp), shape = CircleShape)
+            }
+            SkeletonBox(modifier = Modifier.size(72.dp), shape = artistShape)
+            SkeletonLine(modifier = Modifier.fillMaxWidth(0.8f), height = 18.dp)
+            SkeletonLine(modifier = Modifier.fillMaxWidth(0.55f), height = 14.dp)
         }
     }
 }
@@ -422,30 +455,31 @@ fun ArtistDetailSkeleton(
                 )
                 Column(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
+                        .align(Alignment.BottomStart)
                         .padding(horizontal = 20.dp, vertical = 20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                    horizontalAlignment = Alignment.Start
                 ) {
-                    SkeletonLine(modifier = Modifier.width(200.dp), height = 30.dp)
-                    Spacer(modifier = Modifier.height(8.dp))
+                    SkeletonLine(modifier = Modifier.width(200.dp), height = 36.dp)
+                    Spacer(modifier = Modifier.height(6.dp))
                     SkeletonLine(modifier = Modifier.width(130.dp), height = 13.dp)
-                    Spacer(modifier = Modifier.height(18.dp))
-                    SkeletonBox(
-                        modifier = Modifier
-                            .width(180.dp)
-                            .height(44.dp),
-                        shape = CircleShape
-                    )
                 }
             }
         }
 
         item {
             Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                SkeletonBox(modifier = Modifier.width(100.dp).height(44.dp), shape = CircleShape)
+                Spacer(modifier = Modifier.weight(1f))
+                SkeletonBox(modifier = Modifier.size(48.dp), shape = CircleShape)
+                SkeletonBox(modifier = Modifier.size(56.dp), shape = CircleShape)
+            }
             // Crowd Favorites Section Header
-            Column(modifier = Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 8.dp)) {
-                SkeletonLine(modifier = Modifier.width(54.dp), height = 9.dp)
-                Spacer(modifier = Modifier.height(6.dp))
+            Column(modifier = Modifier.padding(start = 16.dp, top = 24.dp, end = 16.dp, bottom = 12.dp)) {
                 SkeletonLine(modifier = Modifier.width(110.dp), height = 18.dp)
             }
         }

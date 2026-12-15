@@ -126,7 +126,8 @@ data class BlexsyAccountSyncSummary(
     val historyCount: Int,
     val favoritesCount: Int,
     val albumsCount: Int,
-    val artistsCount: Int = 0
+    val artistsCount: Int = 0,
+    val latestHistoryTrack: Track? = null
 )
 
 data class BlexsyAccountPlayerState(
@@ -137,7 +138,13 @@ data class BlexsyAccountPlayerState(
     val queue: List<Track>,
     val volume: Double? = null,
     val shuffle: Boolean? = null,
-    val repeat: String? = null
+    val repeat: String? = null,
+    val transport: Boolean = false,
+    val selection: Boolean = false,
+    val remoteQueue: Boolean = false,
+    val remoteRadio: Boolean = false,
+    val radioEnabled: Boolean = false,
+    val radioSeed: Track? = null
 )
 
 data class BlexsyAccountPlayerSnapshot(
@@ -298,7 +305,14 @@ object BlexsyAccountRules {
     }
 
     fun trackToSnapshotJson(track: Track): JsonObject? {
-        val source = detectTrackSource(track.id) ?: return null
+        val (snapshotId, source) = when {
+            isSpotifyTrackId(track.id) -> track.id to "spotify"
+            isYoutubeVideoId(track.id) -> track.id to "youtube"
+            else -> {
+                val yt = track.youtubeId?.trim()?.takeIf { isYoutubeVideoId(it) } ?: return null
+                yt to "youtube"
+            }
+        }
         val name = track.displayTitle.trim()
         if (name.isEmpty()) return null
         val artists = track.artist
@@ -308,7 +322,7 @@ object BlexsyAccountRules {
             .ifEmpty { listOf("Unknown Artist") }
 
         return buildJsonObject {
-            put("id", track.id)
+            put("id", snapshotId)
             if (source == "youtube") put("source", "youtube")
             put("name", name)
             put("artists", buildJsonArray { artists.forEach { add(JsonPrimitive(it)) } })
@@ -488,7 +502,13 @@ object BlexsyAccountRules {
                 queue = queue,
                 volume = volume,
                 shuffle = shuffle,
-                repeat = repeat
+                repeat = repeat,
+                transport = st["transport"]?.jsonPrimitive?.booleanOrNull == true,
+                remoteQueue = st["remote_queue"]?.jsonPrimitive?.booleanOrNull == true,
+                remoteRadio = st["remote_radio"]?.jsonPrimitive?.booleanOrNull == true,
+                radioEnabled = st["radio_enabled"]?.jsonPrimitive?.booleanOrNull == true,
+                radioSeed = (st["radio_seed"] as? JsonObject)?.let { snapshotJsonToTrack(it) },
+                selection = st["selection"]?.jsonPrimitive?.booleanOrNull == true
             )
         }
 
@@ -1355,7 +1375,8 @@ object BlexsyAccountManager {
                     historyCount = cloudHistory.size,
                     favoritesCount = cloudFavorites.size,
                     albumsCount = cloudAlbums.size,
-                    artistsCount = cloudArtists.size
+                    artistsCount = cloudArtists.size,
+                    latestHistoryTrack = cloudHistory.firstOrNull()
                 )
             )
         } catch (e: Exception) {
@@ -1420,7 +1441,8 @@ object BlexsyAccountManager {
         queue: List<Track>,
         volume: Double? = null,
         shuffle: Boolean? = null,
-        repeat: String? = null
+        repeat: String? = null,
+        radioSeed: Track? = null
     ): BlexsyAccountPlayerSnapshot? {
         val current = _session.value ?: return null
         val trackSnap = BlexsyAccountRules.trackToSnapshotJson(track) ?: return null
@@ -1445,6 +1467,8 @@ object BlexsyAccountManager {
                     if (volume != null) put("volume", volume.coerceIn(0.0, 1.0))
                     if (shuffle != null) put("shuffle", shuffle)
                     if (!repeat.isNullOrBlank()) put("repeat", repeat)
+                    put("radio_enabled", radioSeed != null)
+                    radioSeed?.let { seed -> BlexsyAccountRules.trackToSnapshotJson(seed)?.let { put("radio_seed", it) } }
                 })
             }
             val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player") {
@@ -1467,12 +1491,115 @@ object BlexsyAccountManager {
             return snap
         }
 
-        if (_remotePlayer.value?.deviceId != current.deviceId) return null
+        val owner = _remotePlayer.value?.deviceId
+        if (owner != null && owner != current.deviceId) return null
         return runCatching { putOnce(lastKnownRevision) }.getOrNull()
     }
 
     private var ownershipRequests = 0
     val isCheckingPlaybackOwnership: Boolean get() = ownershipRequests > 0
+
+    suspend fun remoteEdit(
+        queue: List<Track>? = null,
+        radioSeed: Track? = null
+    ) {
+        val current = _session.value ?: return
+        val snap = refreshPlayerOnly() ?: error("Tidak dapat memeriksa perangkat aktif.")
+        val target = snap.deviceId ?: return
+        if (target == current.deviceId) return
+        val body = buildJsonObject {
+            put("device_id", target)
+            put("revision", snap.revision)
+            queue?.let { list ->
+                put("queue", JsonArray(list.take(100).mapNotNull { BlexsyAccountRules.trackToSnapshotJson(it) }))
+            }
+            radioSeed?.let { BlexsyAccountRules.trackToSnapshotJson(it)?.let { snapshot -> put("radio_seed", snapshot) } }
+        }
+        val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player/remote") {
+            header(HttpHeaders.Authorization, "Bearer ${current.token}")
+            contentType(ContentType.Application.Json)
+            setBody(body.toString())
+        }
+        val (status, obj) = handleStatus(resp)
+        if (!status.isSuccess()) error("Gagal mengubah pemutaran (${status.value}).")
+        val updated = BlexsyAccountRules.parsePlayerSnapshot(obj)
+        if (updated.revision >= lastKnownRevision) {
+            lastKnownRevision = updated.revision
+            _remotePlayer.value = updated
+        }
+    }
+
+    suspend fun setRemotePlaying(snap: BlexsyAccountPlayerSnapshot, playing: Boolean) {
+        val current = _session.value ?: error("Belum masuk ke akun.")
+        suspend fun send(targetSnap: BlexsyAccountPlayerSnapshot): Pair<HttpStatusCode, JsonObject> {
+            val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player/playing") {
+                header(HttpHeaders.Authorization, "Bearer ${current.token}")
+                contentType(ContentType.Application.Json)
+                setBody(buildJsonObject {
+                    put("device_id", targetSnap.deviceId)
+                    put("revision", targetSnap.revision)
+                    put("playing", playing)
+                }.toString())
+            }
+            return handleStatus(resp)
+        }
+        var (status, obj) = send(snap)
+        if (status == HttpStatusCode.Conflict) {
+            val fresh = refreshPlayerOnly()
+            if (fresh != null && fresh.deviceId != null && fresh.deviceId != current.deviceId) {
+                val retried = send(fresh)
+                status = retried.first
+                obj = retried.second
+            } else if (fresh?.deviceId == null) {
+                // The owning device went offline and was released: nothing remote to control.
+                throw IllegalStateException("Perangkat aktif sudah offline.")
+            }
+        }
+        check(status.isSuccess()) { "Gagal mengubah pemutaran (${status.value})." }
+        val updated = BlexsyAccountRules.parsePlayerSnapshot(obj)
+        if (updated.revision >= lastKnownRevision) {
+            lastKnownRevision = updated.revision
+            _remotePlayer.value = updated
+        }
+    }
+
+    suspend fun sendSelectionIfRemote(track: Track, queue: List<Track>, upcomingOnly: Boolean = false): Boolean {
+        val current = _session.value ?: return false
+        val snap = refreshPlayerOnly() ?: error("Tidak dapat memeriksa perangkat aktif.")
+        val target = snap.deviceId ?: return false
+        if (target == current.deviceId) return false
+        val upcoming = if (upcomingOnly) {
+            queue
+        } else {
+            val idx = queue.indexOfFirst { it.id == track.id }
+            if (idx >= 0) queue.drop(idx + 1) else queue
+        }
+        val body = buildJsonObject {
+            put("device_id", target)
+            put("revision", snap.revision)
+            put("track", BlexsyAccountRules.trackToSnapshotJson(track) ?: error("Lagu tidak valid"))
+            put("queue", JsonArray(upcoming.take(100).mapNotNull(BlexsyAccountRules::trackToSnapshotJson)))
+        }
+        val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player/selection") {
+            header(HttpHeaders.Authorization, "Bearer ${current.token}")
+            contentType(ContentType.Application.Json)
+            setBody(body.toString())
+        }
+        val (status, obj) = handleStatus(resp)
+        if (status.isSuccess()) {
+            val updated = BlexsyAccountRules.parsePlayerSnapshot(obj)
+            if (updated.revision >= lastKnownRevision) {
+                lastKnownRevision = updated.revision
+                _remotePlayer.value = updated
+            }
+            return true
+        }
+        // The owning device may have gone offline between the refresh and this request.
+        // Re-read the player; if nobody owns playback any more, fall back to local playback.
+        val owner = refreshPlayerOnly()?.deviceId
+        if (owner == null || owner == current.deviceId) return false
+        throw IllegalStateException("Gagal mengirim lagu ke perangkat aktif (${status.value}).")
+    }
 
     suspend fun ensurePlaybackOwnership(): Result<Unit> {
         val current = _session.value ?: return Result.success(Unit)
@@ -1481,7 +1608,8 @@ object BlexsyAccountManager {
             runCatching {
                 val snap = refreshPlayerOnly() ?: error("Tidak dapat memeriksa perangkat aktif. Coba lagi.")
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if (snap.deviceId != current.deviceId) {
+                check(snap.deviceId == null || snap.deviceId == current.deviceId) { "Pilih perangkat lewat Hubungkan ke perangkat." }
+                if (snap.deviceId == null) {
                     val transferred = transferPlayback(current.deviceId).getOrThrow()
                     check(transferred.deviceId == current.deviceId && !transferred.conflict) {
                         "Gagal mengambil alih pemutaran. Coba lagi."

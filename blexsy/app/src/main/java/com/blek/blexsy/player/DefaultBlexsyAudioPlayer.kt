@@ -47,6 +47,16 @@ class DefaultBlexsyAudioPlayer(
 
     private var tickerJob: Job? = null
 
+    override fun restorePaused(track: Track, queue: List<Track>, positionMs: Long) {
+        if (_isPlaying.value) return
+        _currentTrack.value = track
+        _queue.value = queue
+        _durationMs.value = track.durationMs ?: 0L
+        _positionMs.value = positionMs
+        _queueSource.value = QueueSource.CONTEXT
+        _contextTitle.value = null
+    }
+
     override fun play(track: Track, newQueue: List<Track>) {
         play(track, newQueue, null)
     }

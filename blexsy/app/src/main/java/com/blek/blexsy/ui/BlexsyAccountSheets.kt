@@ -444,8 +444,14 @@ fun DeviceConnectBottomSheet(
                             BlexsyButton(
                                 text = "Putar di sini",
                                 onClick = {
-                                    onResumeRemotePlayback(remoteSnap)
-                                    onDismiss()
+                                    scope.launch {
+                                        BlexsyAccountManager.transferPlayback(active.deviceId)
+                                            .onSuccess { snap ->
+                                                onResumeRemotePlayback(snap)
+                                                onDismiss()
+                                            }
+                                            .onFailure { feedback = it.message }
+                                    }
                                 },
                                 size = ButtonSize.Sm
                             )

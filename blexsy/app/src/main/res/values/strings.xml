@@ -378,4 +378,9 @@
 
     <!-- Artist Details -->
     <string name="artist_subscribers">%1$s subscribers</string>
+    <string name="artist_followers">%1$s followers</string>
+    <string name="artist_monthly_listeners">%1$s monthly listeners</string>
+    <string name="artist_follow">Follow</string>
+    <string name="artist_following">Following</string>
+    <string name="artist_shuffle">Shuffle top tracks</string>
 </resources>

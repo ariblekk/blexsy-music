@@ -238,7 +238,7 @@ object BlexsyTypography {
             fontFamily = HeadingFont,
             fontSize = 32.sp,
             lineHeight = 38.sp,
-            fontWeight = FontWeight.ExtraBold,
+            fontWeight = FontWeight.Bold,
             letterSpacing = 0.2.sp,
             color = BlexsyColors.TextPrimary
         )
@@ -248,7 +248,7 @@ object BlexsyTypography {
             fontFamily = HeadingFont,
             fontSize = 26.sp,
             lineHeight = 32.sp,
-            fontWeight = FontWeight.ExtraBold,
+            fontWeight = FontWeight.Bold,
             letterSpacing = 0.2.sp,
             color = BlexsyColors.TextPrimary
         )
@@ -258,7 +258,7 @@ object BlexsyTypography {
             fontFamily = HeadingFont,
             fontSize = 22.sp,
             lineHeight = 28.sp,
-            fontWeight = FontWeight.ExtraBold,
+            fontWeight = FontWeight.Bold,
             letterSpacing = 0.2.sp,
             color = BlexsyColors.TextPrimary
         )

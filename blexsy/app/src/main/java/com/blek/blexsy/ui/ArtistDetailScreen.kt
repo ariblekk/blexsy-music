@@ -13,6 +13,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -137,7 +139,7 @@ fun ArtistDetailScreen(
         if (isLoading) {
             ArtistDetailSkeleton(
                 modifier = Modifier.fillMaxSize(),
-                rows = 6
+                rows = 5
             )
         } else if (error != null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -223,205 +225,110 @@ fun ArtistDetailScreen(
                                     )
                                 )
                         )
-                        // Artist info and play button (Left-aligned row on tablet, centered column on phone)
-                        if (layout.isTablet) {
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 20.dp)
-                                    .graphicsLayer {
-                                        alpha = (1f - (listState.firstVisibleItemScrollOffset / 400f)).coerceIn(0f, 1f)
-                                    },
-                                verticalAlignment = Alignment.Bottom,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 16.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    CoverImage(
-                                        url = art.image,
-                                        size = 88,
-                                        shapeRadius = 44,
-                                        modifier = Modifier.padding(end = 16.dp)
+                        // One editorial hero for phone and tablet; actions remain full-width below.
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 20.dp),
+                            horizontalAlignment = Alignment.Start
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = art.name,
+                                    style = BlexsyTypography.Display.copy(
+                                        fontSize = if (layout.isTablet) 44.sp else 36.sp,
+                                        lineHeight = if (layout.isTablet) 50.sp else 42.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.White
+                                    ),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (art.verified) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = IcSealCheck,
+                                        contentDescription = stringResource(R.string.a11y_verified),
+                                        tint = Color(0xFF3D91F4),
+                                        modifier = Modifier.size(24.dp)
                                     )
-                                    Column {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = art.name,
-                                                style = BlexsyTypography.Display.copy(
-                                                    fontFamily = HeadingFont,
-                                                    fontSize = 32.sp,
-                                                    lineHeight = 38.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    letterSpacing = 0.3.sp,
-                                                    color = Color.White
-                                                ),
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            if (art.verified) {
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Icon(
-                                                    imageVector = IcSealCheck,
-                                                    contentDescription = stringResource(R.string.a11y_verified),
-                                                    tint = Color(0xFF3D91F4),
-                                                    modifier = Modifier.size(24.dp)
-                                                )
-                                            }
-                                        }
-
-                                        val subCount = art.followers?.takeIf { it > 0 } ?: art.monthlyListeners?.takeIf { it > 0 }
-                                        val subText = if (!art.subscribers.isNullOrBlank()) {
-                                            art.subscribers
-                                        } else if (subCount != null) {
-                                            stringResource(R.string.artist_subscribers, formatSubscriberNumber(subCount))
-                                        } else null
-                                        if (subText != null) {
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Text(
-                                                text = subText,
-                                                style = BlexsyTypography.BodyMuted.copy(
-                                                    fontFamily = MonoFont,
-                                                    color = Color.White.copy(alpha = 0.75f),
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    BlexsyButton(
-                                        text = if (isFollowed) "Following" else "Follow",
-                                        onClick = toggleFollow,
-                                        leadingIcon = if (isFollowed) IcCheck else IcPlus,
-                                        variant = if (isFollowed) ButtonVariant.Secondary else ButtonVariant.Outline,
-                                        size = ButtonSize.Md
-                                    )
-                                    if (art.topTracks.isNotEmpty()) {
-                                        BlexsyButton(
-                                            text = stringResource(if (isPlayingArtist) R.string.player_pause else R.string.player_play),
-                                            onClick = {
-                                                if (isPlayingArtist) {
-                                                    player.pause()
-                                                } else {
-                                                    player.play(art.topTracks.first(), art.topTracks)
-                                                }
-                                            },
-                                            leadingIcon = if (isPlayingArtist) IcPause else IcPlay,
-                                            variant = ButtonVariant.Primary,
-                                            size = ButtonSize.Md,
-                                            modifier = Modifier.widthIn(min = 128.dp, max = 180.dp)
-                                        )
-                                    }
                                 }
                             }
-                        } else {
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 20.dp)
-                                    .graphicsLayer {
-                                        alpha = (1f - (listState.firstVisibleItemScrollOffset / 400f)).coerceIn(0f, 1f)
-                                    },
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center,
-                                    modifier = Modifier.padding(horizontal = 8.dp)
-                                ) {
-                                    Text(
-                                        text = art.name,
-                                        style = BlexsyTypography.Display.copy(
-                                            fontFamily = HeadingFont,
-                                            fontSize = 30.sp,
-                                            lineHeight = 36.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.3.sp,
-                                            color = Color.White
-                                        ),
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.weight(1f, fill = false)
+                            val subText = when {
+                                !art.subscribers.isNullOrBlank() -> art.subscribers
+                                (art.followers ?: 0) > 0 -> stringResource(
+                                    R.string.artist_followers, formatSubscriberNumber(art.followers!!))
+                                (art.monthlyListeners ?: 0) > 0 -> stringResource(
+                                    R.string.artist_monthly_listeners, formatSubscriberNumber(art.monthlyListeners!!))
+                                else -> null
+                            }
+                            if (subText != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = subText,
+                                    style = BlexsyTypography.BodyMuted.copy(
+                                        color = Color.White.copy(alpha = 0.8f),
+                                        fontSize = 13.sp
                                     )
-                                    if (art.verified) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = IcSealCheck,
-                                            contentDescription = stringResource(R.string.a11y_verified),
-                                            tint = Color(0xFF3D91F4),
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    }
-                                }
-
-                                val subCount = art.followers?.takeIf { it > 0 } ?: art.monthlyListeners?.takeIf { it > 0 }
-                                val subText = if (!art.subscribers.isNullOrBlank()) {
-                                    art.subscribers
-                                } else if (subCount != null) {
-                                    stringResource(R.string.artist_subscribers, formatSubscriberNumber(subCount))
-                                } else null
-                                if (subText != null) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = subText,
-                                        style = BlexsyTypography.BodyMuted.copy(
-                                            fontFamily = MonoFont,
-                                            color = Color.White.copy(alpha = 0.75f),
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        textAlign = TextAlign.Center
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.height(18.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    BlexsyButton(
-                                        text = if (isFollowed) "Following" else "Follow",
-                                        onClick = toggleFollow,
-                                        leadingIcon = if (isFollowed) IcCheck else IcPlus,
-                                        variant = if (isFollowed) ButtonVariant.Secondary else ButtonVariant.Outline,
-                                        size = ButtonSize.Md
-                                    )
-                                    if (art.topTracks.isNotEmpty()) {
-                                        BlexsyButton(
-                                            text = stringResource(if (isPlayingArtist) R.string.player_pause else R.string.player_play),
-                                            onClick = {
-                                                if (isPlayingArtist) {
-                                                    player.pause()
-                                                } else {
-                                                    player.play(art.topTracks.first(), art.topTracks)
-                                                }
-                                            },
-                                            leadingIcon = if (isPlayingArtist) IcPause else IcPlay,
-                                            variant = ButtonVariant.Primary,
-                                            size = ButtonSize.Md,
-                                            modifier = Modifier.widthIn(min = 136.dp, max = 190.dp)
-                                        )
-                                    }
-                                }
+                                )
                             }
                         }
                     }
                 }
 
-                item { Spacer(modifier = Modifier.height(8.dp)) }
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            BlexsyButton(
+                                text = stringResource(if (isFollowed) R.string.artist_following else R.string.artist_follow),
+                                onClick = toggleFollow,
+                                enabled = onToggleFollowArtist != null,
+                                leadingIcon = if (isFollowed) IcCheck else IcPlus,
+                                variant = ButtonVariant.Secondary,
+                                size = ButtonSize.Md,
+                                modifier = Modifier.widthIn(max = 180.dp)
+                            )
+                        }
+                        FilledIconButton(
+                            onClick = {
+                                val queue = art.topTracks.filter { it.isPlayable }.shuffled()
+                                queue.firstOrNull()?.let { player.play(it, queue) }
+                            },
+                            enabled = art.topTracks.any { it.isPlayable },
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = Color(0xFF282828),
+                                contentColor = BlexsyColors.TextPrimary
+                            ),
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(IcShuffle, contentDescription = stringResource(R.string.artist_shuffle))
+                        }
+                        FilledIconButton(
+                            onClick = {
+                                if (isPlayingArtist) player.pause()
+                                else art.topTracks.firstOrNull { it.isPlayable }?.let { player.play(it, art.topTracks) }
+                            },
+                            enabled = art.topTracks.any { it.isPlayable },
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = BlexsyColors.Primary,
+                                contentColor = BlexsyColors.OnPrimary
+                            ),
+                            modifier = Modifier.size(56.dp)
+                        ) {
+                            Icon(
+                                if (isPlayingArtist) IcPause else IcPlay,
+                                contentDescription = stringResource(if (isPlayingArtist) R.string.player_pause else R.string.player_play),
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                }
 
                 val hasAlbums = art.albums.isNotEmpty()
                 val hasSingles = art.singlesAndEps.isNotEmpty()
@@ -450,8 +357,6 @@ fun ArtistDetailScreen(
                                             track = track,
                                             index = index,
                                             isPlayingThis = activeTrack?.id == track.id,
-                                            isFavorite = favorites.any { it.id == track.id },
-                                            onToggleFavorite = onToggleFavorite?.let { cb -> { cb(track) } },
                                             onClick = { player.play(track, art.topTracks) },
                                             onMore = { onTrackOptions(track, art.topTracks) }
                                         )
@@ -468,8 +373,6 @@ fun ArtistDetailScreen(
                                 track = track,
                                 index = index,
                                 isPlayingThis = activeTrack?.id == track.id,
-                                isFavorite = favorites.any { it.id == track.id },
-                                onToggleFavorite = onToggleFavorite?.let { cb -> { cb(track) } },
                                 onClick = { player.play(track, art.topTracks) },
                                 onMore = { onTrackOptions(track, art.topTracks) }
                             )
@@ -888,7 +791,7 @@ private fun ArtistAboutCard(
                             Text(
                                 text = "#${artist.worldRank} Global",
                                 style = BlexsyTypography.Caption.copy(
-                                    fontFamily = MonoFont,
+                                    fontFamily = SansFont,
                                     color = BlexsyColors.Primary,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp
@@ -902,7 +805,7 @@ private fun ArtistAboutCard(
                     Text(
                         text = listeningHeadline,
                         style = BlexsyTypography.Title.copy(
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = BlexsyColors.Primary
@@ -916,7 +819,7 @@ private fun ArtistAboutCard(
                     Text(
                         text = secondaryStat,
                         style = BlexsyTypography.Caption.copy(
-                            fontFamily = MonoFont,
+                            fontFamily = SansFont,
                             fontSize = 12.sp,
                             color = BlexsyColors.TextSecondary
                         ),
@@ -1100,7 +1003,7 @@ private fun ArtistAboutDialog(
                                 Text(
                                     text = "#${artist.worldRank} in the World",
                                     style = BlexsyTypography.Caption.copy(
-                                        fontFamily = MonoFont,
+                                        fontFamily = SansFont,
                                         color = BlexsyColors.Primary,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 12.sp
@@ -1111,7 +1014,7 @@ private fun ArtistAboutDialog(
                                 Text(
                                     text = "ID: ${artist.id}",
                                     style = BlexsyTypography.Caption.copy(
-                                        fontFamily = MonoFont,
+                                        fontFamily = SansFont,
                                         color = Color.White.copy(alpha = 0.65f),
                                         fontSize = 11.sp
                                     )
@@ -1201,7 +1104,7 @@ private fun ArtistAboutDialog(
                                         Text(
                                             text = pin.type.uppercase(),
                                             style = BlexsyTypography.Caption.copy(
-                                                fontFamily = MonoFont,
+                                                fontFamily = SansFont,
                                                 color = BlexsyColors.Primary,
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold
@@ -1270,7 +1173,7 @@ private fun ArtistAboutDialog(
                                         Text(
                                             text = link.url,
                                             style = BlexsyTypography.Caption.copy(
-                                                fontFamily = MonoFont,
+                                                fontFamily = SansFont,
                                                 fontSize = 11.sp,
                                                 color = BlexsyColors.TextSecondary
                                             ),
@@ -1314,7 +1217,7 @@ private fun ArtistAboutDialog(
                                         Text(
                                             text = "#${idx + 1}",
                                             style = BlexsyTypography.Title.copy(
-                                                fontFamily = MonoFont,
+                                                fontFamily = SansFont,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = BlexsyColors.Primary
@@ -1338,7 +1241,7 @@ private fun ArtistAboutDialog(
                                             Text(
                                                 text = "${formatExactCount(city.listeners)} listeners",
                                                 style = BlexsyTypography.Caption.copy(
-                                                    fontFamily = MonoFont,
+                                                    fontFamily = SansFont,
                                                     fontSize = 12.sp,
                                                     color = BlexsyColors.TextSecondary
                                                 )
@@ -1423,7 +1326,7 @@ private fun ArtistStatTile(
         Text(
             text = label,
             style = BlexsyTypography.Caption.copy(
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = BlexsyColors.TextSecondary,
@@ -1434,7 +1337,7 @@ private fun ArtistStatTile(
         Text(
             text = primaryValue,
             style = BlexsyTypography.Title.copy(
-                fontFamily = MonoFont,
+                fontFamily = SansFont,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 color = BlexsyColors.TextPrimary

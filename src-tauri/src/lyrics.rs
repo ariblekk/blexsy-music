@@ -1,6 +1,4 @@
-use crate::innertube::{clean_artist, clean_track_title};
 use crate::models::{LyricLine, LyricWord, LyricsResult, Track};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
@@ -22,601 +20,21 @@ impl LyricsClient {
         Self { http }
     }
 
-    pub async fn fetch_lyrics(&self, track: &Track) -> LyricsResult {
-        let title = clean_for_lyrics_search(&clean_track_title(&track.title));
-        let artist = clean_artist(&track.artist);
-        let dur_sec = track.duration_ms.map(|ms| ms / 1000).filter(|&d| d > 0);
-
-        // 1. Parallel race of 4 syllable/word-synced providers (1:1 with Android BlexsyApiClient)
-        let (bini_res, lrcred_res, better_res, lplus_res) = tokio::join!(
-            self.fetch_bini_lyrics(&title, &artist, dur_sec),
-            self.fetch_lrc_red(&title, &artist, dur_sec),
-            self.fetch_better_lyrics(&title, &artist, dur_sec),
-            self.fetch_lyrics_plus(&title, &artist)
-        );
-
-        let mut fallback_line_synced: Option<LyricsResult> = None;
-        for candidate in [bini_res, lrcred_res, better_res, lplus_res]
-            .into_iter()
-            .flatten()
-        {
-            if candidate.has_word_sync {
-                return candidate;
-            }
-            if fallback_line_synced.is_none() && candidate.is_synced {
-                fallback_line_synced = Some(candidate);
-            }
+    pub async fn fetch_lyrics(&self, track: &Track) -> Result<LyricsResult, String> {
+        if track.id.len() != 22 || !track.id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return Ok(build_lyrics_result("", "spotifree-rs"));
         }
-
-        if let Some(synced) = fallback_line_synced {
-            return synced;
+        let response = self.http
+            .get(format!("https://blexsy.blek.my.id/v1/track/{}/lyrics", track.id))
+            .timeout(std::time::Duration::from_secs(20))
+            .send().await.map_err(|e| format!("Gagal memuat lirik: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("Gagal memuat lirik (HTTP {status})"));
         }
-
-        // 2. Fallback chain: LRCLIB -> Unison -> SimpMusic -> KuGou
-        if let Some(res) = self.try_lrclib_get(&title, &artist, dur_sec).await {
-            return res;
-        }
-        if let Some(res) = self.try_lrclib_search(&title, &artist).await {
-            return res;
-        }
-        if let Some(res) = self.try_unison(&title, &artist, dur_sec).await {
-            return res;
-        }
-        if let Some(ref ytid) = track.youtube_id {
-            if let Some(res) = self.try_simpmusic(ytid, dur_sec).await {
-                return res;
-            }
-        }
-        if let Some(res) = self.try_kugou(&title, &artist, dur_sec).await {
-            return res;
-        }
-
-        LyricsResult {
-            lyrics: String::new(),
-            source: "Blexsy".to_string(),
-            is_synced: false,
-            has_word_sync: false,
-            lines: Vec::new(),
-        }
+        let payload = response.json::<Value>().await.map_err(|e| format!("Invalid lyrics response: {e}"))?;
+        parse_backend_lyrics(&payload)
     }
-
-    async fn fetch_bini_lyrics(
-        &self,
-        title: &str,
-        artist: &str,
-        track_sec: Option<i64>,
-    ) -> Option<LyricsResult> {
-        let mut url = format!(
-            "https://lyrics-api.binimum.org/?track={}",
-            urlencoding::encode(title)
-        );
-        if !artist.is_empty() {
-            url.push_str(&format!("&artist={}", urlencoding::encode(artist)));
-        }
-        if let Some(d) = track_sec {
-            url.push_str(&format!("&duration={d}"));
-        }
-
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let obj: Value = resp.json().await.ok()?;
-        let results = obj.get("results")?.as_array()?;
-
-        let mut valid_hits: Vec<&Value> = results
-            .iter()
-            .filter(|hit| {
-                let hit_artist = hit
-                    .get("artist_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                is_artist_similar(artist, hit_artist)
-            })
-            .collect();
-
-        valid_hits.sort_by(|a, b| {
-            let a_word = a.get("timing_type").and_then(|v| v.as_str()) == Some("word");
-            let b_word = b.get("timing_type").and_then(|v| v.as_str()) == Some("word");
-            b_word.cmp(&a_word).then_with(|| {
-                if let Some(ts) = track_sec {
-                    let da = a
-                        .get("duration")
-                        .and_then(|v| {
-                            v.as_f64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                        })
-                        .unwrap_or(0.0);
-                    let db = b
-                        .get("duration")
-                        .and_then(|v| {
-                            v.as_f64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                        })
-                        .unwrap_or(0.0);
-                    let diff_a = (da - ts as f64).abs();
-                    let diff_b = (db - ts as f64).abs();
-                    diff_a
-                        .partial_cmp(&diff_b)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-        });
-
-        for hit in valid_hits.into_iter().take(2) {
-            if let Some(lyrics_url) = hit
-                .get("lyricsUrl")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                if let Ok(doc_res) = self.http.get(lyrics_url).send().await {
-                    if doc_res.status().is_success() {
-                        if let Ok(text) = doc_res.text().await {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                return Some(build_lyrics_result(trimmed, "BiniLyrics"));
-                            }
-                        }
-                    }
-                }
-            }
-            let isrc = hit
-                .get("isrc")
-                .and_then(|v| v.as_str())
-                .or_else(|| hit.get("id").and_then(|v| v.as_str()))
-                .filter(|s| !s.is_empty());
-            if let Some(code) = isrc {
-                for ext in ["ttml", "lrc"] {
-                    let u = format!("https://lrc.red/s/{code}.{ext}");
-                    if let Ok(doc_res) = self.http.get(&u).send().await {
-                        if doc_res.status().is_success() {
-                            if let Ok(text) = doc_res.text().await {
-                                let trimmed = text.trim();
-                                if !trimmed.is_empty() {
-                                    return Some(build_lyrics_result(trimmed, "BiniLyrics"));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    async fn fetch_lrc_red(
-        &self,
-        title: &str,
-        artist: &str,
-        track_sec: Option<i64>,
-    ) -> Option<LyricsResult> {
-        let query = if artist.is_empty() {
-            title.to_string()
-        } else {
-            format!("{title} {artist}")
-        };
-        let url = format!(
-            "https://lrc.red/search.json?q={}",
-            urlencoding::encode(&query)
-        );
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let payload: Value = resp.json().await.ok()?;
-        let hits = payload.get("hits")?.as_array()?;
-
-        for hit in hits.iter().take(5) {
-            let hit_title = hit
-                .get("title")
-                .or_else(|| hit.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let hit_artist = hit.get("artist").and_then(|v| v.as_str()).unwrap_or("");
-            let hit_dur = hit
-                .get("duration")
-                .and_then(|v| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .unwrap_or(0.0);
-
-            if let Some(ts) = track_sec {
-                if hit_dur > 0.0 && (hit_dur - ts as f64).abs() > 8.0 {
-                    continue;
-                }
-            }
-            if !is_title_match(title, hit_title) || !is_artist_similar(artist, hit_artist) {
-                continue;
-            }
-            if let Some(isrc) = hit
-                .get("isrc")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                for ext in ["ttml", "lrc"] {
-                    let u = format!("https://lrc.red/s/{isrc}.{ext}");
-                    if let Ok(lrc_res) = self.http.get(&u).send().await {
-                        if lrc_res.status().is_success() {
-                            if let Ok(text) = lrc_res.text().await {
-                                let trimmed = text.trim();
-                                if !trimmed.is_empty() {
-                                    return Some(build_lyrics_result(trimmed, "lrc.red"));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    async fn fetch_better_lyrics(
-        &self,
-        title: &str,
-        artist: &str,
-        track_sec: Option<i64>,
-    ) -> Option<LyricsResult> {
-        let endpoints = [
-            ("https://lyrics-api.boidu.dev/getLyrics", "BetterLyrics"),
-            (
-                "https://lyrics-api.boidu.dev/qq/getLyrics",
-                "BetterLyrics Portato",
-            ),
-        ];
-
-        for (endpoint, prov_name) in endpoints {
-            let mut url = format!("{endpoint}?s={}", urlencoding::encode(title));
-            if !artist.is_empty() {
-                url.push_str(&format!("&a={}", urlencoding::encode(artist)));
-            }
-            if let Some(d) = track_sec {
-                url.push_str(&format!("&d={d}"));
-            }
-            let Ok(res) = self.http.get(&url).send().await else {
-                continue;
-            };
-            if !res.status().is_success() {
-                continue;
-            }
-            let Ok(text) = res.text().await else {
-                continue;
-            };
-            let trimmed = text.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with("<!DOCTYPE")
-                || trimmed.to_lowercase().contains("\"error\"")
-            {
-                continue;
-            }
-            let parsed_text = if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
-                json_val
-                    .get("lyrics")
-                    .or_else(|| json_val.get("ttml"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            } else {
-                Some(trimmed.to_string())
-            };
-
-            if let Some(final_text) = parsed_text.filter(|s| !s.trim().is_empty()) {
-                return Some(build_lyrics_result(&final_text, prov_name));
-            }
-        }
-        None
-    }
-
-    async fn fetch_lyrics_plus(&self, title: &str, artist: &str) -> Option<LyricsResult> {
-        let mirrors = [
-            "https://lyricsplus.binimum.org",
-            "https://lyricsplus.prjktla.my.id",
-            "https://lyricsplus.atomix.one",
-            "https://lyricsplus.prjktla.workers.dev",
-            "https://lyricsplus-seven.vercel.app",
-        ];
-
-        for mirror in mirrors {
-            let mut url = format!("{mirror}/v2/lyrics/get?title={}", urlencoding::encode(title));
-            if !artist.is_empty() {
-                url.push_str(&format!("&artist={}", urlencoding::encode(artist)));
-            }
-            let Ok(res) = self.http.get(&url).send().await else {
-                continue;
-            };
-            if !res.status().is_success() {
-                continue;
-            }
-            let Ok(obj) = res.json::<Value>().await else {
-                continue;
-            };
-            let Some(lyrics_arr) = obj.get("lyrics").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            if lyrics_arr.is_empty() {
-                continue;
-            }
-
-            let mut sb = String::new();
-            for line in lyrics_arr {
-                let time = line
-                    .get("time")
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .unwrap_or(0);
-                let text_line = line.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(syllabus) = line
-                    .get("syllabus")
-                    .and_then(|v| v.as_array())
-                    .filter(|a| !a.is_empty())
-                {
-                    let m = (time / 60000) % 60;
-                    let s = (time / 1000) % 60;
-                    let ms = (time % 1000) / 10;
-                    sb.push_str(&format!("[{m:02}:{s:02}.{ms:02}]"));
-                    for sy in syllabus {
-                        let st = sy
-                            .get("time")
-                            .and_then(|v| {
-                                v.as_i64()
-                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                            })
-                            .unwrap_or(time);
-                        let stx = sy.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        let sm = (st / 60000) % 60;
-                        let ss = (st / 1000) % 60;
-                        let sms = (st % 1000) / 10;
-                        sb.push_str(&format!("<{sm:02}:{ss:02}.{sms:02}>{stx}"));
-                    }
-                    sb.push('\n');
-                } else if !text_line.trim().is_empty() {
-                    let m = (time / 60000) % 60;
-                    let s = (time / 1000) % 60;
-                    let ms = (time % 1000) / 10;
-                    sb.push_str(&format!("[{m:02}:{s:02}.{ms:02}] {text_line}\n"));
-                }
-            }
-            let converted = sb.trim();
-            if !converted.is_empty() {
-                return Some(build_lyrics_result(converted, "LyricsPlus"));
-            }
-        }
-        None
-    }
-
-    async fn try_lrclib_get(
-        &self,
-        title: &str,
-        artist: &str,
-        dur_sec: Option<i64>,
-    ) -> Option<LyricsResult> {
-        let mut url = format!(
-            "https://lrclib.net/api/get?track_name={}&artist_name={}",
-            urlencoding::encode(title),
-            urlencoding::encode(artist)
-        );
-        if let Some(d) = dur_sec.filter(|&d| d > 0) {
-            url.push_str(&format!("&duration={d}"));
-        }
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let obj: Value = resp.json().await.ok()?;
-        let raw = obj
-            .get("syncedLyrics")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                obj.get("plainLyrics")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            })?;
-        Some(build_lyrics_result(raw, "LRCLIB"))
-    }
-
-    async fn try_lrclib_search(&self, title: &str, artist: &str) -> Option<LyricsResult> {
-        let url = format!(
-            "https://lrclib.net/api/search?track_name={}&artist_name={}",
-            urlencoding::encode(title),
-            urlencoding::encode(artist)
-        );
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let arr: Vec<Value> = resp.json().await.ok()?;
-        for item in &arr {
-            if let Some(synced) = item
-                .get("syncedLyrics")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                return Some(build_lyrics_result(synced, "LRCLIB"));
-            }
-        }
-        for item in &arr {
-            if let Some(plain) = item
-                .get("plainLyrics")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                return Some(build_lyrics_result(plain, "LRCLIB"));
-            }
-        }
-        None
-    }
-
-    async fn try_simpmusic(&self, ytid: &str, track_sec: Option<i64>) -> Option<LyricsResult> {
-        if ytid.trim().is_empty() {
-            return None;
-        }
-        let url = format!("https://api-lyrics.simpmusic.org/v1/{ytid}");
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let obj: Value = resp.json().await.ok()?;
-        let arr = obj.get("data")?.as_array()?;
-        let best_item = arr.iter().min_by_key(|item| {
-            let d = item
-                .get("duration")
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .unwrap_or(0);
-            (d - track_sec.unwrap_or(0)).abs()
-        })?;
-        let raw = best_item
-            .get("richSyncLyrics")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                best_item
-                    .get("syncedLyrics")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .or_else(|| {
-                best_item
-                    .get("plainLyrics")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            })?;
-        Some(build_lyrics_result(raw, "SimpMusic"))
-    }
-
-    async fn try_unison(
-        &self,
-        title: &str,
-        artist: &str,
-        dur_sec: Option<i64>,
-    ) -> Option<LyricsResult> {
-        let mut url = format!(
-            "https://unison.boidu.dev/lyrics?song={}&artist={}",
-            urlencoding::encode(title),
-            urlencoding::encode(artist)
-        );
-        if let Some(d) = dur_sec.filter(|&d| d > 0) {
-            url.push_str(&format!("&duration={d}"));
-        }
-        let resp = self.http.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let obj: Value = resp.json().await.ok()?;
-        let raw = obj
-            .pointer("/data/lyrics")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())?;
-        Some(build_lyrics_result(raw, "Unison"))
-    }
-
-    async fn try_kugou(
-        &self,
-        title: &str,
-        artist: &str,
-        track_sec: Option<i64>,
-    ) -> Option<LyricsResult> {
-        let kw = if artist.is_empty() {
-            title.to_string()
-        } else {
-            format!("{title} - {artist}")
-        };
-        let search_url = format!(
-            "https://mobileservice.kugou.com/api/v3/search/song?version=9108&plat=0&pagesize=5&showtype=0&keyword={}",
-            urlencoding::encode(&kw)
-        );
-        let s_resp = self.http.get(&search_url).send().await.ok()?;
-        let s_obj: Value = s_resp.json().await.ok()?;
-        let info_arr = s_obj.pointer("/data/info")?.as_array()?;
-
-        let mut candidates: Vec<&Value> = info_arr
-            .iter()
-            .filter(|item| {
-                if let Some(ts) = track_sec {
-                    let d = item
-                        .get("duration")
-                        .and_then(|v| {
-                            v.as_i64()
-                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                        })
-                        .unwrap_or(0);
-                    (d - ts).abs() <= 8
-                } else {
-                    true
-                }
-            })
-            .collect();
-
-        candidates.sort_by_key(|item| {
-            let d = item
-                .get("duration")
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .unwrap_or(0);
-            if let Some(ts) = track_sec {
-                (d - ts).abs()
-            } else {
-                0
-            }
-        });
-
-        for item in candidates.into_iter().take(2) {
-            let Some(hash) = item.get("hash").and_then(|h| h.as_str()) else {
-                continue;
-            };
-            let lrc_search_url = format!(
-                "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash={hash}"
-            );
-            let Ok(ls_resp) = self.http.get(&lrc_search_url).send().await else {
-                continue;
-            };
-            let Ok(ls_obj) = ls_resp.json::<Value>().await else {
-                continue;
-            };
-            let Some(cand) = ls_obj.pointer("/candidates/0") else {
-                continue;
-            };
-            let Some(cid) = cand.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(accesskey) = cand.get("accesskey").and_then(|v| v.as_str()) else {
-                continue;
-            };
-
-            let dl_url = format!(
-                "https://lyrics.kugou.com/download?fmt=lrc&charset=utf8&client=pc&ver=1&id={cid}&accesskey={accesskey}"
-            );
-            let Ok(dl_resp) = self.http.get(&dl_url).send().await else {
-                continue;
-            };
-            let Ok(dl_obj) = dl_resp.json::<Value>().await else {
-                continue;
-            };
-            let Some(b64) = dl_obj.get("content").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Ok(bytes) = BASE64.decode(b64.trim()) else {
-                continue;
-            };
-            let Ok(decoded) = String::from_utf8(bytes) else {
-                continue;
-            };
-            if !decoded.trim().is_empty() && !decoded.contains("纯音乐") {
-                return Some(build_lyrics_result(&decoded, "KuGou"));
-            }
-        }
-        None
-    }
-
     pub async fn translate_lines(&self, lines: Vec<String>) -> Vec<String> {
         if lines.is_empty() {
             return Vec::new();
@@ -940,49 +358,47 @@ fn collect_missing_runs(slots: &[Option<String>], base: usize) -> Vec<(usize, us
     runs
 }
 
-fn clean_for_lyrics_search(raw: &str) -> String {
-    let re = Regex::new(
-        r"(?i)\s*[\(\[]\s*(?:feat\.?|ft\.?|with|prod\.?|remastered|bonus[^)\]]*|deluxe[^)\]]*|explicit|clean)\b[^)\]]*[\)\]]",
-    )
-    .unwrap();
-    let s = re.replace_all(raw, "").to_string();
-    s.split(" - ").next().unwrap_or(&s).trim().to_string()
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn backend_payload_preserves_sync_plain_and_empty_results() {
+        let result = parse_backend_lyrics(&json!({"lyrics": {
+            "kind": "synced", "source": "upload", "plain": "Hello world",
+            "synced": "[00:10.00]<00:10.00>Hello <00:11.00>world"
+        }})).unwrap();
+        assert!(result.is_synced && result.has_word_sync);
+        assert_eq!(result.source, "upload");
+        let plain = parse_backend_lyrics(&json!({"lyrics": {"kind": "plain", "plain": "Hello\nworld"}})).unwrap();
+        assert_eq!(plain.lyrics, "Hello\nworld");
+        assert!(!plain.is_synced);
+        for payload in [json!({"lyrics": null}), json!({"lyrics": {"kind": "instrumental", "plain": "ignored"}})] {
+            assert!(parse_backend_lyrics(&payload).unwrap().lyrics.is_empty());
+        }
+        assert!(parse_backend_lyrics(&json!({"lyrics": {"kind": "unexpected"}})).is_err());
+    }
 }
 
-fn normalize_match_token(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn is_title_match(expected: &str, candidate: &str) -> bool {
-    let a = normalize_match_token(&clean_for_lyrics_search(expected));
-    let b = normalize_match_token(&clean_for_lyrics_search(candidate));
-    if a.is_empty() || b.is_empty() {
-        return false;
+fn parse_backend_lyrics(payload: &Value) -> Result<LyricsResult, String> {
+    let lyrics = match payload.get("lyrics") {
+        Some(Value::Null) | None => return Ok(build_lyrics_result("", "spotifree-rs")),
+        Some(value) => value,
+    };
+    let source = lyrics.get("source").and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty()).unwrap_or("spotifree-rs");
+    let kind = lyrics.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind == "instrumental" || lyrics.get("instrumental").and_then(Value::as_bool) == Some(true) {
+        return Ok(build_lyrics_result("", source));
     }
-    a == b || a.contains(&b) || b.contains(&a)
-}
-
-fn is_artist_similar(expected: &str, candidate: &str) -> bool {
-    if expected.trim().is_empty() || candidate.trim().is_empty() {
-        return true;
+    if kind != "synced" && kind != "plain" {
+        return Err("Unknown backend lyrics kind".to_string());
     }
-    let a = normalize_match_token(expected);
-    let b = normalize_match_token(candidate);
-    if a == b || a.contains(&b) || b.contains(&a) {
-        return true;
-    }
-    let primary_a = expected
-        .split([',', '&', '/'])
-        .next()
-        .map(normalize_match_token)
-        .unwrap_or_default();
-    !primary_a.is_empty() && (b.contains(&primary_a) || primary_a.contains(&b))
+    let synced = if kind == "synced" { lyrics.get("synced").and_then(Value::as_str) } else { None };
+    let raw = synced.filter(|s| !s.trim().is_empty())
+        .or_else(|| lyrics.get("plain").and_then(Value::as_str)).unwrap_or("");
+    Ok(build_lyrics_result(raw, source))
 }
 
 pub fn build_lyrics_result(raw: &str, source: &str) -> LyricsResult {

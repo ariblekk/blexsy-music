@@ -39,13 +39,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+
 /**
  * Spotify-styled volume seekbar connected to the system AudioManager stream.
  */
 @Composable
-fun VolumeSlider(
-    modifier: Modifier = Modifier
-) {
+fun VolumeSlider(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -95,7 +94,7 @@ fun VolumeSlider(
             Icon(
                 imageVector = if (currentVolume == 0) IcSpeakerSlash else IcSpeakerLow,
                 contentDescription = stringResource(R.string.a11y_volume_down),
-                tint = BlexsyColors.TextSecondary,
+                tint = BlexsyColors.TextPrimary,
                 modifier = Modifier.size(22.dp)
             )
         }
@@ -190,7 +189,7 @@ fun VolumeSlider(
             Icon(
                 imageVector = IcSpeakerHigh,
                 contentDescription = stringResource(R.string.a11y_volume_up),
-                tint = BlexsyColors.TextSecondary,
+                tint = BlexsyColors.TextPrimary,
                 modifier = Modifier.size(22.dp)
             )
         }

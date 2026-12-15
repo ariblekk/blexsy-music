@@ -40,8 +40,11 @@ npm install
 # Run desktop app in development mode
 npm run tauri dev
 
-# Build production frontend + Windows installer (NSIS)
+# Build production frontend + Windows installers (NSIS & MSI)
 npm run tauri build
+
+# Build NSIS installer only (.exe) -> src-tauri/target/release/bundle/nsis/
+npm run tauri build -- --bundles nsis
 ```
 
 ### Verification

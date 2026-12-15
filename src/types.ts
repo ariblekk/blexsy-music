@@ -328,6 +328,12 @@ export interface AccountDevice {
 }
 
 export interface AccountPlayerState {
+  selection?: boolean;
+  transport?: boolean;
+  remote_queue?: boolean;
+  remote_radio?: boolean;
+  radio_enabled?: boolean;
+  radio_seed?: Track | null;
   track: Track;
   youtubeId: string;
   positionMs: number;

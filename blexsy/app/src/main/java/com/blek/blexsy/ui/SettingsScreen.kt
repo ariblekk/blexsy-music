@@ -938,7 +938,7 @@ fun SettingsScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             text = BlexsyThemeConfig.appName.uppercase(),
-                            style = BlexsyTypography.Display.copy(fontSize = 22.sp, fontWeight = FontWeight.ExtraBold),
+                            style = BlexsyTypography.Display.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold),
                             color = BlexsyColors.TextPrimary
                         )
                         Spacer(modifier = Modifier.height(2.dp))

@@ -137,6 +137,13 @@ export function computeSyncedPositionMs(
   return pos;
 }
 
+export function pausedAccountPlayback(snap: AccountPlayerSnapshot, recent?: Track | null) {
+  const state = snap.state;
+  if (!state?.track) return recent ? { queue: [recent], positionMs: 0 } : null;
+  const track = { ...state.track, youtubeId: state.youtubeId || state.track.youtubeId };
+  return { queue: [track, ...state.queue.filter(t => t.id !== track.id)], positionMs: computeSyncedPositionMs(snap) };
+}
+
 export function formatRelativeUnixTime(unixSecs: number, nowUnixSecs = Math.floor(Date.now() / 1000)): string {
   if (!unixSecs || unixSecs <= 0) return "Tidak diketahui";
   const diff = Math.max(0, nowUnixSecs - unixSecs);
@@ -159,11 +166,14 @@ export function decideRemotePlaybackAction(params: {
   if (!myDeviceId || !nextSnapshot) return "none";
   if (prevSnapshot && nextSnapshot.revision < prevSnapshot.revision) return "none";
 
-  // Ownership, not the remote playing flag, determines whether local audio must yield.
+  // Ownership, not the remote playing flag, decides which device is authoritative. But a
+  // device that only holds a paused/dead ownership must not stop audio that is playing here —
+  // that is what made a phone/desktop pause on its own after a stale or paused owner.
   if (
     isLocallyPlaying &&
     nextSnapshot.deviceId &&
-    nextSnapshot.deviceId !== myDeviceId
+    nextSnapshot.deviceId !== myDeviceId &&
+    nextSnapshot.state?.playing === true
   ) {
     return "pause_yield";
   }

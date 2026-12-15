@@ -24,8 +24,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
@@ -35,6 +37,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
@@ -55,6 +58,38 @@ enum class ButtonVariant {
     Ghost,     // Completely transparent background
     Danger     // Red warning style
 }
+
+/**
+ * Single source of truth for the frosted-glass look used by nav, mini player and player controls.
+ *
+ * Compose cannot blur what is painted behind a composable, so the effect is faked the same way
+ * iOS surfaces are approximated on Android: a translucent vertical tint, a faint grain layer and a
+ * hairline light edge. Tweak alphas here instead of re-implementing the recipe per component.
+ */
+fun Modifier.frostedGlass(
+    shape: Shape = CircleShape,
+    tint: Color = Color.White,
+    topAlpha: Float = 0.18f,
+    bottomAlpha: Float = 0.07f,
+    borderWidth: Dp = 1.dp,
+    borderAlpha: Float = 0.20f,
+    grainAlpha: Float = FrostGrainAlpha,
+    alpha: Float = 1f
+): Modifier = this
+    .clip(shape)
+    .background(
+        Brush.verticalGradient(
+            listOf(
+                tint.copy(alpha = topAlpha * alpha),
+                tint.copy(alpha = bottomAlpha * alpha)
+            )
+        ),
+        shape
+    )
+    .drawBehind {
+        drawRect(brush = FrostGrainBrush, alpha = grainAlpha * alpha)
+    }
+    .border(borderWidth, tint.copy(alpha = borderAlpha * alpha), shape)
 
 enum class ButtonSize(
     val height: Dp,
@@ -505,7 +540,8 @@ fun <T> BlexsyTabs(
                             color = animatedTextColor,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

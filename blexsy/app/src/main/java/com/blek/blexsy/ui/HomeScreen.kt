@@ -35,6 +35,7 @@ import com.blek.blexsy.model.ArtistSummary
 import com.blek.blexsy.model.ChartFeed
 import com.blek.blexsy.model.HomeSection
 import com.blek.blexsy.model.HomeSectionItem
+import com.blek.blexsy.player.RemoteAwareBlexsyAudioPlayer
 import com.blek.blexsy.model.Playlist
 import com.blek.blexsy.model.Track
 import com.blek.blexsy.model.TrackCredits
@@ -56,6 +57,7 @@ fun HomeScreen(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val localPlayer = (player as? RemoteAwareBlexsyAudioPlayer)?.localPlayer() ?: player
 
     var screenStack by remember { mutableStateOf<List<BlexsyScreen>>(listOf(BlexsyScreen.Main)) }
     var selectedTab by remember { mutableStateOf(0) } // 0: Home, 1: Search, 2: Library, 3: Profile
@@ -154,7 +156,9 @@ fun HomeScreen(
     var userEmail by remember { mutableStateOf(localAccountLabel) }
     var userTotalSpins by remember { mutableIntStateOf(0) }
 
+    var restoredAccount by remember(player) { mutableStateOf<String?>(null) }
     LaunchedEffect(
+        blexsyAccountSession?.token,
         blexsyAccountSession?.userId,
         blexsyAccountSession?.username,
         blexsyAccountSession?.name
@@ -163,8 +167,20 @@ fun HomeScreen(
         if (cloud != null) {
             userName = cloud.displayName
             userEmail = "@${cloud.username} • ${cloud.deviceName}"
-            BlexsyAccountManager.syncLibrary(library)
+            val summary = BlexsyAccountManager.syncLibrary(library).getOrNull()
+            val snap = BlexsyAccountManager.remotePlayer.value
+            if (restoredAccount != cloud.token && snap != null && BlexsyAccountManager.session.value?.token == cloud.token) {
+                restoredAccount = cloud.token
+                val state = snap.state
+                if (state == null) {
+                    summary?.latestHistoryTrack?.let { player.restorePaused(it, listOf(it), 0L) }
+                } else if (snap.deviceId == null || snap.deviceId == cloud.deviceId) {
+                    val track = state.track.copy(youtubeId = state.youtubeId.ifBlank { state.track.youtubeId })
+                    player.restorePaused(track, listOf(track) + state.queue.filterNot { it.id == track.id }, BlexsyAccountRules.computeSyncedPositionMs(snap))
+                }
+            }
         } else {
+            restoredAccount = null
             userName = initialUserName
             userEmail = localAccountLabel
         }
@@ -296,13 +312,9 @@ fun HomeScreen(
                 listOf(trackWithYt)
             }
             val seekTargetMs = BlexsyAccountRules.computeSyncedPositionMs(snap)
-            player.play(trackWithYt, handoffQueue)
-            scope.launch {
-                if (seekTargetMs > 1_500L) {
-                    delay(1_200L)
-                    player.seekTo(seekTargetMs)
-                }
-            }
+            // Start at the synced position directly: no audible 0:00 jump, no delayed seek.
+            localPlayer.play(trackWithYt, handoffQueue, null, seekTargetMs)
+            if (state.radioEnabled && state.radioSeed != null) localPlayer.adoptRadio(state.radioSeed)
         }
     }
 
@@ -312,9 +324,15 @@ fun HomeScreen(
         prevRemotePlayer = snap
         val myDevId = BlexsyAccountManager.session.value?.deviceId ?: return
 
-        val action = BlexsyAccountRules.decideRemotePlaybackAction(
+        if (snap.deviceId == myDevId && snap.state?.transport == true && prev?.revision != snap.revision) {
+            if (!snap.state.playing) localPlayer.pause()
+            else if (localPlayer.currentTrack.value?.id == snap.state.track.id) localPlayer.resume()
+            else handleResumeRemotePlayback(snap)
+            return
+        }
+        val action = if (snap.deviceId == myDevId && snap.state?.selection == true && prev?.revision != snap.revision) RemotePlaybackAction.TAKEOVER_PLAY else BlexsyAccountRules.decideRemotePlaybackAction(
             myDeviceId = myDevId,
-            isLocallyPlaying = player.isPlaying.value,
+            isLocallyPlaying = (player as? RemoteAwareBlexsyAudioPlayer)?.localIsPlaying() ?: player.isPlaying.value,
             prevSnapshot = prev,
             nextSnapshot = snap,
             lastPushedRevision = BlexsyAccountManager.lastPushedRevision
@@ -322,7 +340,7 @@ fun HomeScreen(
         when (action) {
             RemotePlaybackAction.PAUSE_YIELD -> {
                 yieldedToRemote = true
-                player.pause()
+                localPlayer.pause()
                 val devName = BlexsyAccountManager.devices.value
                     .firstOrNull { it.id == snap.deviceId }?.name ?: "perangkat lain"
                 Toast.makeText(context, "Dijeda — sedang diputar di $devName", Toast.LENGTH_SHORT).show()
@@ -382,13 +400,34 @@ fun HomeScreen(
         }
     }
 
-    // Push playback state to Blexsy Cloud Account on track/play-state changes & periodic ticks
+    // Prewarm the stream URL of the mirrored remote track. URL resolution is the slow part of a
+    // handoff, so doing it while this phone merely mirrors makes "Putar di sini" much faster.
+    // Only metadata is resolved here; no audio bytes are fetched.
+    val mirroredRemote by BlexsyAccountManager.remotePlayer.collectAsState()
+    LaunchedEffect(mirroredRemote?.deviceId, mirroredRemote?.state?.track?.id) {
+        val snap = mirroredRemote ?: return@LaunchedEffect
+        val state = snap.state ?: return@LaunchedEffect
+        val myDev = blexsyAccountSession?.deviceId ?: return@LaunchedEffect
+        if (snap.deviceId == null || snap.deviceId == myDev) return@LaunchedEffect
+        val track = state.track
+        val withYt = if (state.youtubeId.isBlank()) track else track.copy(youtubeId = state.youtubeId)
+        runCatching { InnerTubeService.resolveTrackStream(context.applicationContext, withYt) }
+    }
+
+    var hasPlayedLocally by remember(blexsyAccountSession?.token, player) { mutableStateOf(false) }
+    // Push playback state only after actual playback, not while hydrating a paused session.
     LaunchedEffect(blexsyAccountSession?.token, activeTrack?.id, activeTrack?.youtubeId, isPlaying) {
         if (blexsyAccountSession == null) return@LaunchedEffect
         val track = activeTrack ?: return@LaunchedEffect
-        if (BlexsyAccountManager.remotePlayer.value?.deviceId != blexsyAccountSession?.deviceId) return@LaunchedEffect
-        if (isPlaying) yieldedToRemote = false
-        if (!isPlaying && yieldedToRemote) return@LaunchedEffect
+        // Push when this device owns playback, or when nobody owns it yet (the push claims it).
+        // Mirroring another device is the only case that must never push.
+        val owner = BlexsyAccountManager.remotePlayer.value?.deviceId
+        if (owner != null && owner != blexsyAccountSession?.deviceId) return@LaunchedEffect
+        if (isPlaying) {
+            hasPlayedLocally = true
+            yieldedToRemote = false
+        }
+        if (!hasPlayedLocally || (!isPlaying && yieldedToRemote)) return@LaunchedEffect
         val ytId = track.youtubeId?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
             ?: InnerTubeService.cachedVideoIdFor(track)?.takeIf { BlexsyAccountRules.isYoutubeVideoId(it) }
             ?: return@LaunchedEffect
@@ -404,7 +443,8 @@ fun HomeScreen(
             positionMs = player.positionMs.value,
             playing = isPlaying,
             queue = player.queue.value,
-            repeat = repeatWire
+            repeat = repeatWire,
+            radioSeed = player.currentRadioSeed
         )
         if (pushed?.conflict == true) {
             applyRemotePlayerSnapshot(pushed)
@@ -430,7 +470,8 @@ fun HomeScreen(
                     positionMs = player.positionMs.value,
                     playing = true,
                     queue = player.queue.value,
-                    repeat = curRepeatWire
+                    repeat = curRepeatWire,
+                    radioSeed = player.currentRadioSeed
                 )
                 if (hb?.conflict == true) {
                     applyRemotePlayerSnapshot(hb)
@@ -1228,20 +1269,6 @@ fun HomeScreen(
         )
     }
 
-    if (showDeviceConnectSheet) {
-        DeviceConnectBottomSheet(
-            onDismiss = { showDeviceConnectSheet = false },
-            onResumeRemotePlayback = handleResumeRemotePlayback,
-            onTransferredAway = {
-                yieldedToRemote = true
-                player.pause()
-            },
-            onOpenAuth = {
-                showAuthSheet = true
-            }
-        )
-    }
-
     if (availableAppUpdate != null) {
         AppUpdateAvailableDialog(
             info = availableAppUpdate!!,
@@ -1251,22 +1278,41 @@ fun HomeScreen(
 
     // Full Player Modal
     if (showFullPlayer) {
-        FullPlayerModal(
-            player = player,
-            api = api,
-            library = library,
-            onDismiss = { showFullPlayer = false },
-            onOpenArtist = { artistId ->
-                showFullPlayer = false
-                navigateTo(BlexsyScreen.Artist(artistId))
+        CompositionLocalProvider(
+            LocalOpenDeviceConnect provides { showDeviceConnectSheet = true }
+        ) {
+            FullPlayerModal(
+                player = player,
+                api = api,
+                library = library,
+                onDismiss = { showFullPlayer = false },
+                onOpenArtist = { artistId ->
+                    showFullPlayer = false
+                    navigateTo(BlexsyScreen.Artist(artistId))
+                },
+                onOpenAlbum = { albumId ->
+                    showFullPlayer = false
+                    navigateTo(BlexsyScreen.Album(albumId))
+                },
+                onOpenEqualizer = {
+                    showFullPlayer = false
+                    navigateTo(BlexsyScreen.Equalizer)
+                }
+            )
+        }
+    }
+
+    // Compose after the full player so the device sheet opens above it.
+    if (showDeviceConnectSheet) {
+        DeviceConnectBottomSheet(
+            onDismiss = { showDeviceConnectSheet = false },
+            onResumeRemotePlayback = handleResumeRemotePlayback,
+            onTransferredAway = {
+                yieldedToRemote = true
+                localPlayer.pause()
             },
-            onOpenAlbum = { albumId ->
-                showFullPlayer = false
-                navigateTo(BlexsyScreen.Album(albumId))
-            },
-            onOpenEqualizer = {
-                showFullPlayer = false
-                navigateTo(BlexsyScreen.Equalizer)
+            onOpenAuth = {
+                showAuthSheet = true
             }
         )
     }

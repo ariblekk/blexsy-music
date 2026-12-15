@@ -552,7 +552,7 @@ internal fun BrowseCategoryCard(
             text = category.title,
             style = BlexsyTypography.Hero.copy(
                 fontSize = 16.sp,
-                fontWeight = FontWeight.ExtraBold,
+                fontWeight = FontWeight.Bold,
                 color = Color.White
             ),
             maxLines = 2,

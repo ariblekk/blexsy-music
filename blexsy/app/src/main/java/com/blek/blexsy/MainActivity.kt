@@ -82,8 +82,10 @@ class MainActivity : ComponentActivity() {
 
         val player = BlexsyMediaService.sharedPlayer ?: AndroidBlexsyAudioPlayer(this, libraryRepository).also {
             BlexsyMediaService.sharedPlayer = it
-            BlexsyMediaService.start(this)
         }
+        // Always (re)start the media service: it may have stopped itself while paused,
+        // and without it a playing session has no status-bar notification or media session.
+        BlexsyMediaService.start(this)
         player.library = libraryRepository
         audioPlayer = player
 

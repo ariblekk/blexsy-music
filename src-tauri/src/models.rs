@@ -491,6 +491,18 @@ pub struct AccountDevice {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountPlayerState {
+    #[serde(default)]
+    pub selection: bool,
+    #[serde(default)]
+    pub transport: bool,
+    #[serde(default)]
+    pub remote_queue: bool,
+    #[serde(default)]
+    pub remote_radio: bool,
+    #[serde(default)]
+    pub radio_enabled: bool,
+    #[serde(default)]
+    pub radio_seed: Option<Track>,
     pub track: Track,
     pub youtube_id: String,
     pub position_ms: i64,

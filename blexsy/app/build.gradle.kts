@@ -12,8 +12,8 @@ android {
         applicationId = "com.blek.blexsy"
         minSdk = 24
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.0.8"
+        versionCode = 5
+        versionName = "1.0.9"
     }
 
     splits {
@@ -104,6 +104,8 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.session)
+    implementation(libs.androidx.media3.transformer)
+    implementation(libs.androidx.media3.effect)
 
     implementation(libs.ktor.client.core)
     implementation(libs.ktor.client.content.negotiation)

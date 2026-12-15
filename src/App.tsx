@@ -28,6 +28,7 @@ import {
   decideRemotePlaybackAction,
   isCloudPlaylistId,
   mergeAccountLibrary,
+  pausedAccountPlayback,
   resolveAccountAvatarUrl,
 } from "@/lib/account-sync";
 import { getTrackArtists, type TrackArtistOption } from "@/lib/track-artists";
@@ -163,6 +164,8 @@ export default function App() {
 
   // Spotifree-rs Cloud Account State
   const [accountSession, setAccountSession] = useState<AccountSessionView | null>(null);
+  const accountSessionRef = useRef<AccountSessionView | null>(null);
+  accountSessionRef.current = accountSession;
   const [accountStats, setAccountStats] = useState<AccountStats | null>(null);
   const [defaultDeviceName, setDefaultDeviceName] = useState("Blexsy Desktop");
   const [accountDevices, setAccountDevices] = useState<AccountDevice[]>([]);
@@ -179,6 +182,12 @@ export default function App() {
 
   // Audio Player State
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
+  const currentTrackRef = useRef(currentTrack);
+  currentTrackRef.current = currentTrack;
+  const radioSeedRef = useRef<Track | null>(null);
+  const queueSourceRef = useRef<"CONTEXT" | "RADIO">("CONTEXT");
+  const remoteEditRef = useRef<(body: Record<string, unknown>) => Promise<boolean>>(() => Promise.resolve(false));
+  const applyRemotePlayerSnapshotRef = useRef<(snap: AccountPlayerSnapshot) => void>(() => {});
   const [queue, setQueue] = useState<Track[]>([]);
   const [queueIndex, setQueueIndex] = useState<number>(-1);
   const [queueSource, setQueueSource] = useState<"CONTEXT" | "RADIO">("CONTEXT");
@@ -288,6 +297,7 @@ export default function App() {
     invalidatePrefetchCache,
   } = useAudioEngine(audioRef);
   const playbackRequestIdRef = useRef(0);
+  const localPlaybackRequestedRef = useRef(false);
   const playbackRetryRef = useRef<{ trackId: string; count: number } | null>(null);
   const lastPrefetchedTrackIdRef = useRef<string | null>(null);
   const waitingForRadioRef = useRef(false);
@@ -454,26 +464,9 @@ export default function App() {
           if (savedAccount.name?.trim()) {
             updateProfileName(savedAccount.name);
           }
-          invoke<AccountSyncPayload>("account_sync_library")
-            .then((cloud) => {
-              const merged = mergeAccountLibrary(libraryRef.current, cloud);
-              persistLibrary(merged);
-              if (cloud.stats) setAccountStats(cloud.stats);
-            })
-            .catch(() => {});
-          invoke<AccountDevice[]>("account_get_devices")
-            .then(setAccountDevices)
-            .catch(() => {});
-          invoke<AccountPlayerSnapshot>("account_get_player")
-            .then((snap) => {
-              accountPlayerRevisionRef.current = snap.revision;
-              accountPlayerRef.current = snap;
-              setAccountPlayer(snap);
-            })
-            .catch(() => {});
         }
 
-        if (snapshot?.lastTrack) {
+        if (snapshot?.lastTrack && !localPlaybackRequestedRef.current) {
           const restoredQueue =
             snapshot.lastQueue && snapshot.lastQueue.length > 0
               ? snapshot.lastQueue
@@ -527,6 +520,46 @@ export default function App() {
     })();
   }, []);
 
+  // Hydrate once on startup/login. Never use the play/transfer path for restoration.
+  useEffect(() => {
+    if (!accountSession) return;
+    let cancelled = false;
+    const librarySync = invoke<AccountSyncPayload>("account_sync_library").then(cloud => {
+      if (cancelled) return null;
+      persistLibrary(mergeAccountLibrary(libraryRef.current, cloud));
+      if (cloud.stats) setAccountStats(cloud.stats);
+      return cloud.history[0];
+    }).catch(() => null);
+    invoke<AccountDevice[]>("account_get_devices").then(devices => {
+      if (!cancelled) setAccountDevices(devices);
+    }).catch(() => {});
+    invoke<AccountPlayerSnapshot>("account_get_player").then(async fetched => {
+      if (cancelled) return;
+      if (!accountPlayerRef.current || fetched.revision >= accountPlayerRef.current.revision) {
+        accountPlayerRef.current = fetched;
+        accountPlayerRevisionRef.current = fetched.revision;
+        setAccountPlayer(fetched);
+      }
+      const recent = accountPlayerRef.current.state ? null : await librarySync;
+      if (cancelled || localPlaybackRequestedRef.current) return;
+      const snap = accountPlayerRef.current;
+      // A foreign owner is mirrored directly by the bar; leave the local queue alone.
+      if (!snap || (snap.state && snap.deviceId && snap.deviceId !== accountSession.deviceId)) return;
+      const restored = pausedAccountPlayback(snap, recent);
+      if (!restored) return;
+      setCurrentTrack(restored.queue[0]);
+      setQueue(restored.queue);
+      setQueueIndex(0);
+      setDurationMs(restored.queue[0].durationMs || 0);
+      setPositionMs(restored.positionMs);
+      setQueueSource("CONTEXT");
+      setContextTitle(null);
+      setRadioSeed(null);
+      resetRadioSession([]);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [accountSession?.userId, accountSession?.deviceId, persistLibrary, resetRadioSession]);
+
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
       setIsCheckingUpdate(true);
@@ -550,11 +583,47 @@ export default function App() {
     [showToast]
   );
 
-  const ensurePlaybackOwnership = useCallback(async () => {
+  /**
+   * Sends a track selection to the remote owner. Resolves `true` when the remote device
+   * accepted it, `false` when playback has no owner any more (caller should play locally).
+   */
+  const selectRemoteTrack = useCallback(async (track: Track, upcoming: Track[], snapHint?: AccountPlayerSnapshot | null): Promise<boolean> => {
+    const myDevId = accountSessionRef.current?.deviceId;
+    if (!myDevId) return false;
+    const send = async (snap: AccountPlayerSnapshot) => {
+      if (!snap.deviceId || snap.deviceId === myDevId) return false;
+      const next = await invoke<AccountPlayerSnapshot>("account_select_track", {
+        revision: snap.revision,
+        deviceId: snap.deviceId,
+        track,
+        queue: upcoming.slice(0, 100),
+      });
+      applyRemotePlayerSnapshotRef.current(next);
+      return true;
+    };
+    const cur = snapHint ?? accountPlayerRef.current;
+    try {
+      if (cur?.deviceId && cur.deviceId !== myDevId) return await send(cur);
+    } catch {
+      // Retry once with fresh revision below
+    }
+    const fresh = await invoke<AccountPlayerSnapshot>("account_get_player");
+    applyRemotePlayerSnapshotRef.current(fresh);
+    if (fresh.deviceId && fresh.deviceId !== myDevId) return await send(fresh);
+    return false;
+  }, []);
+
+  const ensurePlaybackOwnership = useCallback(async (explicit = false, selection?: { track: Track; queue: Track[] }) => {
     if (!accountSession) return;
     ownershipRequestsRef.current++;
     try {
       let snap = await invoke<AccountPlayerSnapshot>("account_get_player");
+      if (snap.deviceId && snap.deviceId !== accountSession.deviceId && !explicit) {
+        if (!selection) throw new Error("Pilih perangkat lewat Hubungkan ke perangkat.");
+        const next = await invoke<AccountPlayerSnapshot>("account_select_track", { ...selection, revision: snap.revision, deviceId: snap.deviceId });
+        applyRemotePlayerSnapshotRef.current(next);
+        return "remote";
+      }
       if (snap.deviceId !== accountSession.deviceId) {
         snap = await invoke<AccountPlayerSnapshot>("account_transfer_device", {
           revision: snap.revision,
@@ -586,6 +655,7 @@ export default function App() {
       forceRefresh = false
     ) => {
       if (targetIdx < 0 || targetIdx >= targetQueue.length) return;
+      localPlaybackRequestedRef.current = true;
       const reqId = ++playbackRequestIdRef.current;
       waitingForRadioRef.current = false;
       const track = targetQueue[targetIdx];
@@ -600,7 +670,7 @@ export default function App() {
       if (!autoPlay) return;
 
       try {
-        await ensurePlaybackOwnership();
+        if (await ensurePlaybackOwnership(false, { track, queue: targetQueue.slice(targetIdx + 1, targetIdx + 101) }) === "remote") return;
       } catch (err) {
         if (reqId === playbackRequestIdRef.current) showToast(String(err));
         return;
@@ -756,49 +826,91 @@ export default function App() {
         });
         targetIdx = 0;
       }
-      resetRadioSession([]);
-      setQueueSource("CONTEXT");
-      setContextTitle(ctxTitle ?? null);
-      setRadioSeed(null);
-      setQueue(normalized);
-      loadAndPlayQueueIndex(normalized, targetIdx, 0, true);
+      const startLocal = () => {
+        resetRadioSession([]);
+        setQueueSource("CONTEXT");
+        setContextTitle(ctxTitle ?? null);
+        setRadioSeed(null);
+        setQueue(normalized);
+        loadAndPlayQueueIndex(normalized, targetIdx, 0, true);
+      };
+      const remoteSnap = accountPlayerRef.current;
+      if (accountSessionRef.current && remoteSnap?.deviceId && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
+        void selectRemoteTrack(track, normalized.slice(targetIdx + 1, targetIdx + 101), remoteSnap)
+          .then((handled) => {
+            // Owner vanished (closed/slept): fall through to local playback.
+            if (!handled) startLocal();
+          })
+          .catch((err) => showToast(String(err)));
+        return;
+      }
+      startLocal();
     },
-    [loadAndPlayQueueIndex, resetRadioSession]
+    [loadAndPlayQueueIndex, resetRadioSession, selectRemoteTrack, showToast]
   );
 
   // Seamless Start Song Radio: NEVER restarts the currently playing song from 0:00!
   const startSongRadio = useCallback(
-    (seed: Track) => {
-      const isSameTrack = currentTrack != null && sameTrack(currentTrack, seed);
+    (seed: Track, fromRemote = false) => {
+      const startLocal = () => {
+        const isSameTrack = !fromRemote && currentTrack != null && sameTrack(currentTrack, seed);
+        const effectiveSeed = isSameTrack && currentTrack ? currentTrack : seed;
+        const headEntry: Track = {
+          ...effectiveSeed,
+          queueEntryId: effectiveSeed.queueEntryId || `${effectiveSeed.id}-radio-0`,
+          queueTier: "CONTEXT",
+        };
 
-      const effectiveSeed = isSameTrack && currentTrack ? currentTrack : seed;
-      const headEntry: Track = {
-        ...effectiveSeed,
-        queueEntryId: effectiveSeed.queueEntryId || `${effectiveSeed.id}-radio-0`,
-        queueTier: "CONTEXT",
+        resetRadioSession([effectiveSeed]);
+
+        setQueueSource("RADIO");
+        setContextTitle(null);
+        setRadioSeed(effectiveSeed);
+        queueRef.current = [headEntry];
+        queueIndexRef.current = 0;
+        setQueue([headEntry]);
+        setQueueIndex(0);
+
+        if (!isSameTrack) {
+          loadAndPlayQueueIndex([headEntry], 0, 0, true);
+        }
+
+        fetchAndAppendRadio(effectiveSeed);
+        showToast(`Membuat antrean Radio: ${effectiveSeed.title}`);
       };
-
-      resetRadioSession([effectiveSeed]);
-
-      setQueueSource("RADIO");
-      setContextTitle(null);
-      setRadioSeed(effectiveSeed);
-      queueRef.current = [headEntry];
-      queueIndexRef.current = 0;
-      setQueue([headEntry]);
-      setQueueIndex(0);
-
-      if (!isSameTrack) {
-        loadAndPlayQueueIndex([headEntry], 0, 0, true);
+      const remoteSnap = accountPlayerRef.current;
+      if (!fromRemote && accountSessionRef.current && remoteSnap?.deviceId && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
+        void remoteEditRef
+          .current({ radioSeed: seed })
+          .then((handled) => {
+            // Owner vanished (closed/slept): start the radio locally.
+            if (!handled) startLocal();
+          })
+          .catch((err) => showToast(String(err)));
+        return;
       }
-
-      fetchAndAppendRadio(effectiveSeed);
-      showToast(`Membuat antrean Radio: ${effectiveSeed.title}`);
+      startLocal();
     },
     [currentTrack, fetchAndAppendRadio, loadAndPlayQueueIndex, resetRadioSession, showToast]
   );
 
   const togglePlayPause = useCallback(async () => {
+    const remoteSnap = accountPlayerRef.current;
+    if (remoteSnap?.deviceId && accountSessionRef.current && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
+      void invoke<AccountPlayerSnapshot>("account_set_playing", {
+        revision: remoteSnap.revision,
+        deviceId: remoteSnap.deviceId,
+        playing: !remoteSnap.state?.playing,
+      })
+        .then((next) => applyRemotePlayerSnapshotRef.current(next))
+        .catch(async (err) => {
+          // Owner may have gone offline; refresh so the bar leaves remote mode.
+          const fresh = await invoke<AccountPlayerSnapshot>("account_get_player").catch(() => null);
+          if (fresh) applyRemotePlayerSnapshotRef.current(fresh);
+          showToast(String(err));
+        });
+      return;
+    }
     waitingForRadioRef.current = false;
     const audioEl = audioRef.current;
     if (!audioEl || !currentTrack) return;
@@ -856,18 +968,34 @@ export default function App() {
   ]);
 
   const playNext = useCallback(() => {
-    if (queueIndex + 1 < queue.length) {
-      loadAndPlayQueueIndex(queue, queueIndex + 1, 0, true);
-    } else if (queueSource === "RADIO" && radioSeed) {
-      waitingForRadioRef.current = true;
-      if (!radioRetryAt || Date.now() >= radioRetryAt) fetchAndAppendRadio(radioSeed);
-    } else if (repeatMode === "ALL" && queue.length > 0) {
-      loadAndPlayQueueIndex(queue, 0, 0, true);
-    } else if (currentTrack && settings.autoplayEnabled && repeatMode === "OFF") {
-      startSongRadio(currentTrack);
-      waitingForRadioRef.current = true;
+    const advanceLocal = () => {
+      if (queueIndex + 1 < queue.length) {
+        loadAndPlayQueueIndex(queue, queueIndex + 1, 0, true);
+      } else if (queueSource === "RADIO" && radioSeed) {
+        waitingForRadioRef.current = true;
+        if (!radioRetryAt || Date.now() >= radioRetryAt) fetchAndAppendRadio(radioSeed);
+      } else if (repeatMode === "ALL" && queue.length > 0) {
+        loadAndPlayQueueIndex(queue, 0, 0, true);
+      } else if (currentTrack && settings.autoplayEnabled && repeatMode === "OFF") {
+        startSongRadio(currentTrack);
+        waitingForRadioRef.current = true;
+      }
+    };
+    const remoteSnap = accountPlayerRef.current;
+    if (remoteSnap?.deviceId && accountSessionRef.current && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
+      const upcoming = remoteSnap.state?.queue ?? [];
+      if (upcoming[0]) {
+        void selectRemoteTrack(upcoming[0], upcoming.slice(1), remoteSnap)
+          .then((handled) => {
+            // Owner vanished: advance the local queue instead of doing nothing.
+            if (!handled) advanceLocal();
+          })
+          .catch((err) => showToast(String(err)));
+      }
+      return;
     }
-  }, [currentTrack, loadAndPlayQueueIndex, queue, queueIndex, repeatMode, startSongRadio,
+    advanceLocal();
+  }, [currentTrack, loadAndPlayQueueIndex, queue, queueIndex, repeatMode, selectRemoteTrack, showToast, startSongRadio,
     queueSource, radioSeed, radioRetryAt, settings.autoplayEnabled, fetchAndAppendRadio]);
 
   useEffect(() => {
@@ -877,6 +1005,10 @@ export default function App() {
   }, [queue, queueIndex, loadAndPlayQueueIndex]);
 
   const playPrevious = useCallback(() => {
+    const remoteSnap = accountPlayerRef.current;
+    if (remoteSnap?.deviceId && accountSessionRef.current && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
+      return;
+    }
     const audioEl = audioRef.current;
     if (audioEl && audioEl.currentTime > 3) {
       audioEl.currentTime = 0;
@@ -891,6 +1023,14 @@ export default function App() {
 
   const seekToMs = useCallback(
     (ms: number) => {
+      const remoteSnap = accountPlayerRef.current;
+      if (
+        remoteSnap?.deviceId &&
+        accountSession &&
+        remoteSnap.deviceId !== accountSession.deviceId
+      ) {
+        return;
+      }
       const clamped = Math.max(0, Math.min(durationMs || 0, ms));
       latestPositionMsRef.current = clamped;
       setPositionMs(clamped);
@@ -903,11 +1043,26 @@ export default function App() {
       }
       setDiscordSyncNonce((n) => n + 1);
     },
-    [durationMs]
+    [durationMs, accountSession]
   );
+
+  const remoteQueue = (): Track[] | null => {
+    const snap = accountPlayerRef.current;
+    if (!snap?.deviceId || !accountSessionRef.current || snap.deviceId === accountSessionRef.current.deviceId) return null;
+    return snap.state?.track ? [snap.state.track, ...snap.state.queue] : null;
+  };
 
   const addToQueue = useCallback(
     (track: Track, isNext: boolean) => {
+      const mirror = remoteQueue();
+      if (mirror) {
+        const entry: Track = { ...track, queueEntryId: `${track.id}-${Date.now()}`, queueTier: "USER_QUEUE" };
+        if (isNext) mirror.splice(1, 0, entry);
+        else mirror.push(entry);
+        remoteEditRef.current({ queue: mirror.slice(1) }).catch(() => {});
+        showToast(isNext ? "Diputar berikutnya" : "Ditambahkan ke antrean");
+        return;
+      }
       setQueue((prev) => {
         const copy = [...prev];
         const entry: Track = {
@@ -937,6 +1092,13 @@ export default function App() {
 
   const removeFromQueue = useCallback(
     (targetIdx: number) => {
+      const mirror = remoteQueue();
+      if (mirror) {
+        if (targetIdx === 0 || targetIdx >= mirror.length) return;
+        mirror.splice(targetIdx, 1);
+        remoteEditRef.current({ queue: mirror.slice(1) }).catch(() => {});
+        return;
+      }
       if (targetIdx === queueIndex) return;
       setQueue((prev) => prev.filter((_, idx) => idx !== targetIdx));
       if (targetIdx < queueIndex) {
@@ -947,6 +1109,14 @@ export default function App() {
   );
 
   const reorderQueue = useCallback((fromIdx: number, toIdx: number) => {
+    const mirror = remoteQueue();
+    if (mirror) {
+      if (fromIdx === 0 || toIdx === 0 || fromIdx >= mirror.length || toIdx >= mirror.length) return;
+      const [moved] = mirror.splice(fromIdx, 1);
+      mirror.splice(toIdx, 0, moved);
+      remoteEditRef.current({ queue: mirror.slice(1) }).catch(() => {});
+      return;
+    }
     const { items, activeIndex } = reorderQueueWithIndex(
       queueRef.current,
       queueIndexRef.current,
@@ -1037,6 +1207,20 @@ export default function App() {
       else if (ev.payload === "prev") playPrevious();
       else if (ev.payload === "quit") {
         const cur = latestSnapshotRef.current;
+        // Tell the account this device stopped playing so the other device does not
+        // keep mirroring a player that is about to exit (best-effort, exit never waits).
+        const playerSnap = accountPlayerRef.current;
+        if (
+          playerSnap?.deviceId &&
+          playerSnap.deviceId === accountSessionRef.current?.deviceId &&
+          playerSnap.state
+        ) {
+          invoke("account_set_playing", {
+            revision: playerSnap.revision,
+            deviceId: playerSnap.deviceId,
+            playing: false,
+          }).catch(() => {});
+        }
         if (cur.currentTrack) {
           invoke("save_playback_snapshot", {
             snapshot: {
@@ -1168,6 +1352,38 @@ export default function App() {
   }, [currentTrack?.id, queue.length, queueSource, contextTitle, isPlaying, flushPlaybackSnapshot]);
 
   // Spotifree-rs Cloud Account Actions & Sync
+  const pushRemoteEdit = useCallback(
+    (body: Record<string, unknown>) => {
+      /** Resolves `true` when the remote owner accepted the edit. */
+      const run = async (): Promise<boolean> => {
+        const myDevId = accountSessionRef.current?.deviceId;
+        const send = async (snap: AccountPlayerSnapshot) => {
+          if (!snap.deviceId || snap.deviceId === myDevId) return false;
+          const next = await invoke<AccountPlayerSnapshot>("account_remote_edit", {
+            ...body,
+            revision: snap.revision,
+            deviceId: snap.deviceId,
+          });
+          applyRemotePlayerSnapshotRef.current(next);
+          return true;
+        };
+        const cur = accountPlayerRef.current;
+        try {
+          if (cur?.deviceId && cur.deviceId !== myDevId) return await send(cur);
+        } catch {
+          // Retry once with fresh revision below
+        }
+        const fresh = await invoke<AccountPlayerSnapshot>("account_get_player");
+        applyRemotePlayerSnapshotRef.current(fresh);
+        if (fresh.deviceId && fresh.deviceId !== myDevId) return await send(fresh);
+        return false;
+      };
+      return run();
+    },
+    []
+  );
+  remoteEditRef.current = pushRemoteEdit;
+
   const applyRemotePlayerSnapshot = useCallback(
     (snap: AccountPlayerSnapshot, devicesList?: AccountDevice[]) => {
       const prev = accountPlayerRef.current;
@@ -1186,7 +1402,33 @@ export default function App() {
 
       const audioEl = audioRef.current;
       const locallyPlaying = Boolean(audioEl && !audioEl.paused);
-      const action = decideRemotePlaybackAction({
+      if (snap.deviceId === myDeviceId && snap.state?.transport && prev?.revision !== snap.revision) {
+        if (!snap.state.playing) { ++playbackRequestIdRef.current; audioEl?.pause(); return; }
+        if (audioEl?.src && currentTrackRef.current?.id === snap.state.track.id) {
+          audioFadeRef.current.cancel();
+          void audioEl.play().catch(err => showToast(String(err)));
+          return;
+        }
+      }
+      const remoteState = snap.state;
+      if (snap.deviceId === myDeviceId && remoteState && prev?.revision !== snap.revision) {
+        if (remoteState.remote_radio && remoteState.radio_seed) {
+          startSongRadio(remoteState.radio_seed, true);
+          return;
+        }
+        if (remoteState.remote_queue) {
+          setQueue([remoteState.track, ...remoteState.queue]);
+          setQueueIndex(0);
+        }
+      }
+      const needsReload = Boolean(
+        snap.deviceId === myDeviceId &&
+        snap.state?.transport &&
+        snap.state.playing &&
+        prev?.revision !== snap.revision &&
+        (!audioEl?.src || currentTrackRef.current?.id !== snap.state.track.id)
+      );
+      const action = snap.deviceId === myDeviceId && (snap.state?.selection || needsReload) && prev?.revision !== snap.revision ? "takeover_play" : decideRemotePlaybackAction({
         myDeviceId,
         isLocallyPlaying: locallyPlaying,
         prevSnapshot: prev,
@@ -1218,17 +1460,20 @@ export default function App() {
           queueEntryId: `${t.id}-handoff-${i}-${Date.now()}`,
           queueTier: "CONTEXT",
         }));
-        resetRadioSession([]);
-        setQueueSource("CONTEXT");
-        setContextTitle("Lanjutan Perangkat");
-        setRadioSeed(null);
+        const handoffRadio = st.radio_enabled ? st.radio_seed ?? null : null;
+        resetRadioSession(handoffRadio ? [handoffRadio] : []);
+        setQueueSource(handoffRadio ? "RADIO" : "CONTEXT");
+        setContextTitle(handoffRadio ? null : "Lanjutan Perangkat");
+        setRadioSeed(handoffRadio);
         setQueue(mergedQueue);
         loadAndPlayQueueIndexRef.current(mergedQueue, 0, syncedPos, true).catch(() => {});
+        if (handoffRadio) fetchAndAppendRadio(handoffRadio);
         showToast(`Melanjutkan "${st.track.title}" di perangkat ini`);
       }
     },
-    [accountSession?.deviceId, resetRadioSession, showToast]
+    [accountSession?.deviceId, resetRadioSession, showToast, startSongRadio, fetchAndAppendRadio]
   );
+  applyRemotePlayerSnapshotRef.current = applyRemotePlayerSnapshot;
 
   const refreshAccountDevicesAndPlayer = useCallback(async () => {
     try {
@@ -1285,9 +1530,8 @@ export default function App() {
       setAccountSession(sess);
       updateProfileName(sess.name || sess.username);
       showToast(`Masuk sebagai ${sess.name || `@${sess.username}`}`);
-      await syncAccountLibrary(true);
     },
-    [showToast, syncAccountLibrary, updateProfileName]
+    [showToast, updateProfileName]
   );
 
   const handleAccountRegister = useCallback(
@@ -1301,9 +1545,8 @@ export default function App() {
       setAccountSession(sess);
       updateProfileName(sess.name || sess.username);
       showToast(`Akun ${sess.name || `@${sess.username}`} dibuat & tersambung`);
-      await syncAccountLibrary(true);
     },
-    [showToast, syncAccountLibrary, updateProfileName]
+    [showToast, updateProfileName]
   );
 
   const handleUpdateProfileName = useCallback(
@@ -1454,7 +1697,7 @@ export default function App() {
   const handleAccountResumeHere = useCallback(async () => {
     if (!accountSession) return;
     try {
-      await ensurePlaybackOwnership();
+      await ensurePlaybackOwnership(true);
       const snap = accountPlayerRef.current;
       if (!snap?.state?.track) {
         showToast("Belum ada pemutaran tersimpan di akun.");
@@ -1565,10 +1808,15 @@ export default function App() {
     return () => clearInterval(interval);
   }, [accountSession, applyRemotePlayerSnapshot]);
 
+  useEffect(() => {
+    radioSeedRef.current = radioSeed;
+    queueSourceRef.current = queueSource;
+  }, [radioSeed, queueSource]);
+
   // State writes never claim ownership; only explicit transfer before audio starts may do that.
   const pushAccountPlayerState = useCallback(
     async () => {
-      if (!accountSession) return;
+      if (!accountSession || !localPlaybackRequestedRef.current) return;
       const cur = latestSnapshotRef.current;
       const track = cur.currentTrack;
       if (!track || !track.youtubeId) return;
@@ -1579,7 +1827,9 @@ export default function App() {
       const effectiveVol = isMuted ? 0 : volume;
       const repeatWire = repeatMode === "ONE" ? "track" : repeatMode === "ALL" ? "context" : "off";
 
-      if (yieldedToRemoteRef.current || accountPlayerRef.current?.deviceId !== accountSession.deviceId) return;
+      if (yieldedToRemoteRef.current) return;
+      const owner = accountPlayerRef.current?.deviceId;
+      if (owner && owner !== accountSession.deviceId) return;
       try {
         const snap = await invoke<AccountPlayerSnapshot>("account_push_player", {
           revision: accountPlayerRevisionRef.current,
@@ -1591,6 +1841,7 @@ export default function App() {
           volume: effectiveVol,
           shuffle: false,
           repeat: repeatWire,
+          radioSeed: queueSourceRef.current === "RADIO" ? radioSeedRef.current : null,
         });
         if (snap.conflict) {
           applyRemotePlayerSnapshot(snap);
@@ -2330,7 +2581,6 @@ export default function App() {
   }, [currentTrack?.id]);
 
   const displayPositionMs = scrubMs ?? positionMs;
-  const maxSeekMs = Math.max(1000, Math.round(durationMs));
 
   const toggleTranslation = useCallback(() => setShowTranslation((value) => !value), []);
 
@@ -2433,6 +2683,40 @@ export default function App() {
       accountPlayer.deviceId !== accountSession.deviceId
   );
 
+  // Mirror the account snapshot in the bar without changing the local queue or audio.
+  const barPlaying = isRemoteDeviceActive ? !!accountPlayer?.state?.playing : isPlaying;
+  const toggleBarPlaying = () => {
+    if (!isRemoteDeviceActive || !accountPlayer) return togglePlayPause();
+    void invoke<AccountPlayerSnapshot>("account_set_playing", { revision: accountPlayer.revision, deviceId: accountPlayer.deviceId, playing: !barPlaying })
+      .then(snap => applyRemotePlayerSnapshot(snap))
+      .catch(async (err) => {
+        // Owner may have gone offline; refresh so the bar leaves remote mode.
+        const fresh = await invoke<AccountPlayerSnapshot>("account_get_player").catch(() => null);
+        if (fresh) applyRemotePlayerSnapshot(fresh);
+        showToast(String(err));
+      });
+  };
+  const barTrack = isRemoteDeviceActive ? accountPlayer?.state?.track : currentTrack;
+
+  // Prewarm the mirrored remote track's stream URL so handing playback back to this desktop
+  // only has to buffer, not resolve. Metadata only; no audio is fetched.
+  const mirroredYoutubeId = isRemoteDeviceActive ? accountPlayer?.state?.youtubeId : null;
+  useEffect(() => {
+    if (!isRemoteDeviceActive || !barTrack) return;
+    prefetchTrackStream({ ...barTrack, youtubeId: mirroredYoutubeId || barTrack.youtubeId });
+  }, [isRemoteDeviceActive, barTrack?.id, mirroredYoutubeId, prefetchTrackStream]);
+  const [remoteElapsed, setRemoteElapsed] = useState(0);
+  useEffect(() => {
+    setRemoteElapsed(0);
+    if (!isRemoteDeviceActive || !barPlaying) return;
+    const start = performance.now();
+    const timer = window.setInterval(() => setRemoteElapsed(performance.now() - start), 500);
+    return () => clearInterval(timer);
+  }, [isRemoteDeviceActive, barPlaying, accountPlayer]);
+  const barPositionMs = isRemoteDeviceActive ? Math.min(barTrack?.durationMs || Infinity, computeSyncedPositionMs(accountPlayer) + (barPlaying ? remoteElapsed : 0)) : displayPositionMs;
+  const barDurationMs = isRemoteDeviceActive ? (barTrack?.durationMs ?? 0) : durationMs;
+  const maxSeekMs = Math.max(1000, Math.round(barDurationMs));
+
   const toggleDevicePopover = useCallback(
     (anchor: "top" | "bottom", e: React.MouseEvent) => {
       e.stopPropagation();
@@ -2444,6 +2728,12 @@ export default function App() {
     },
     [accountSession, devicePopoverAnchor, refreshAccountDevicesAndPlayer]
   );
+
+  const openBarDetails = (e: React.MouseEvent) => {
+    if (isRemoteDeviceActive) return toggleDevicePopover("bottom", e);
+    setRightDockMode("NOW_PLAYING");
+    setShowRightDock(!(showRightDock && rightDockMode === "NOW_PLAYING"));
+  };
 
   return (
     <div
@@ -2482,7 +2772,7 @@ export default function App() {
             title="Blexsy Beranda"
           >
             <img
-              src="/icon.png"
+              src="/desktop-icon.png"
               alt="Blexsy"
               style={{ width: 28, height: 28, borderRadius: 7, objectFit: "cover" }}
             />
@@ -2824,55 +3114,73 @@ export default function App() {
         </main>
 
         {/* Right Now Playing / Queue Dock */}
-        {showRightDock && currentTrack && (
+        {showRightDock && barTrack && (
           <RightDock
-            currentTrack={currentTrack}
-            queueSource={queueSource}
-            radioSeed={radioSeed}
-            contextTitle={contextTitle}
+            currentTrack={barTrack}
+            queueSource={isRemoteDeviceActive ? (accountPlayer?.state?.radio_enabled ? "RADIO" : "CONTEXT") : queueSource}
+            radioSeed={isRemoteDeviceActive ? (accountPlayer?.state?.radio_seed ?? null) : radioSeed}
+            contextTitle={isRemoteDeviceActive ? (accountPlayer?.state?.radio_enabled ? null : "Perangkat Aktif") : contextTitle}
             mode={rightDockMode}
             isFullLyrics={showFullLyrics}
             onToggleFullLyrics={() => setShowFullLyrics((v) => !v)}
             onClose={() => setShowRightDock(false)}
-            isLiked={isTrackLiked(currentTrack.id)}
-            onToggleFavorite={() => toggleFavoriteTrack(currentTrack)}
-            isDownloaded={!!findDownloadedTrack(currentTrack.id)}
-            isDownloading={downloadingIds.includes(currentTrack.id)}
-            onDownload={() => downloadTrack(currentTrack)}
+            isLiked={isTrackLiked(barTrack.id)}
+            onToggleFavorite={() => toggleFavoriteTrack(barTrack)}
+            isDownloaded={!!findDownloadedTrack(barTrack.id)}
+            isDownloading={downloadingIds.includes(barTrack.id)}
+            onDownload={() => downloadTrack(barTrack)}
             onArtist={(id) => pushRoute({ kind: "artist", id })}
             onAlbum={(id) => pushRoute({ kind: "album", id })}
-            onTrackArtist={() => openTrackArtist(currentTrack)}
-            lyricsData={lyricsData}
-            isLoadingLyrics={isLoadingLyrics}
-            positionMs={positionMs}
+            onTrackArtist={() => openTrackArtist(barTrack)}
+            lyricsData={isRemoteDeviceActive ? null : lyricsData}
+            isLoadingLyrics={isRemoteDeviceActive ? false : isLoadingLyrics}
+            positionMs={barPositionMs}
             onSeek={seekToMs}
-            artistProfile={dockArtist}
-            isLoadingArtist={isLoadingDockArtist}
+            artistProfile={isRemoteDeviceActive ? null : dockArtist}
+            isLoadingArtist={isRemoteDeviceActive ? false : isLoadingDockArtist}
             isArtistFollowed={library.followed_artists.some(
-              (a) => a.id === (dockArtist?.id || currentTrack.artistIds?.[0])
+              (a) => a.id === ((!isRemoteDeviceActive && dockArtist?.id) || barTrack.artistIds?.[0])
             )}
             onToggleFollowArtist={toggleFollowArtist}
-            trackCredits={dockCredits}
-            isLoadingCredits={isLoadingDockCredits}
+            trackCredits={isRemoteDeviceActive ? null : dockCredits}
+            isLoadingCredits={isRemoteDeviceActive ? false : isLoadingDockCredits}
             onOpenCredits={() => {
-              setCreditsModalTrack(currentTrack);
-              setCreditsData(dockCredits);
-              if (!dockCredits) {
-                invoke<TrackCredits>("get_track_credits", { track: currentTrack })
+              setCreditsModalTrack(barTrack);
+              setCreditsData(isRemoteDeviceActive ? null : dockCredits);
+              if (isRemoteDeviceActive || !dockCredits) {
+                invoke<TrackCredits>("get_track_credits", { track: barTrack })
                   .then((res) => {
-                    dockCreditsCacheRef.current[currentTrack.id] = res;
-                    setDockCredits(res);
+                    dockCreditsCacheRef.current[barTrack.id] = res;
+                    if (!isRemoteDeviceActive) setDockCredits(res);
                     setCreditsData(res);
                   })
                   .catch(() => {});
               }
             }}
-            queue={queue}
-            queueIndex={queueIndex}
+            queue={isRemoteDeviceActive && accountPlayer?.state ? [accountPlayer.state.track, ...accountPlayer.state.queue] : queue}
+            queueIndex={isRemoteDeviceActive && accountPlayer?.state ? 0 : queueIndex}
             isRadioLoading={isRadioLoading}
             radioError={radioError}
-            onRefreshRadio={() => startSongRadio(currentTrack)}
-            onPlayQueueIndex={(index) => loadAndPlayQueueIndex(queue, index, 0, true)}
+            onRefreshRadio={() => {
+              if (isRemoteDeviceActive) remoteEditRef.current({ radioSeed: barTrack }).catch((err) => showToast(String(err)));
+              else startSongRadio(barTrack);
+            }}
+            onPlayQueueIndex={(index) => {
+              if (isRemoteDeviceActive && accountPlayer?.state) {
+                const full = [accountPlayer.state.track, ...accountPlayer.state.queue];
+                const picked = full[index];
+                if (picked) {
+                  void selectRemoteTrack(picked, full.slice(index + 1), accountPlayer)
+                    .then((handled) => {
+                      // Owner vanished: play the picked track locally instead of doing nothing.
+                      if (!handled) loadAndPlayQueueIndex(full, index, 0, true);
+                    })
+                    .catch((err) => showToast(String(err)));
+                }
+                return;
+              }
+              loadAndPlayQueueIndex(queue, index, 0, true);
+            }}
             onRemoveQueueIndex={removeFromQueue}
             onReorderQueue={reorderQueue}
           />
@@ -2880,24 +3188,17 @@ export default function App() {
       </div>
 
       {/* DOCKED BOTTOM PLAYER BAR */}
-      {currentTrack && (
+      {barTrack && (
         <footer className="bottom-player-bar" aria-label="Kontrol Pemutar">
           {/* Left: Cover + Title + Artist + Like */}
           <div className="bottom-player-left">
             <div
               className="bottom-player-cover"
-              onClick={() => {
-                if (showRightDock && rightDockMode === "NOW_PLAYING") {
-                  setShowRightDock(false);
-                } else {
-                  setRightDockMode("NOW_PLAYING");
-                  setShowRightDock(true);
-                }
-              }}
-              title={showRightDock && rightDockMode === "NOW_PLAYING" ? "Tutup panel Sedang Diputar" : "Buka panel Sedang Diputar"}
+              onClick={openBarDetails}
+              title={isRemoteDeviceActive ? "Hubungkan ke perangkat" : showRightDock && rightDockMode === "NOW_PLAYING" ? "Tutup panel Sedang Diputar" : "Buka panel Sedang Diputar"}
             >
-              {currentTrack.image ? (
-                <img src={currentTrack.image} alt={currentTrack.title} />
+              {barTrack.image ? (
+                <img src={barTrack.image} alt={barTrack.title} />
               ) : (
                 <Music2 size={20} color="var(--text-tertiary)" />
               )}
@@ -2905,37 +3206,30 @@ export default function App() {
             <div className="bottom-player-meta">
               <div
                 className="bottom-player-title"
-                onClick={() => {
-                  if (showRightDock && rightDockMode === "NOW_PLAYING") {
-                    setShowRightDock(false);
-                  } else {
-                    setRightDockMode("NOW_PLAYING");
-                    setShowRightDock(true);
-                  }
-                }}
-                title="Tampilkan panel Sedang Diputar"
+                onClick={openBarDetails}
+                title={isRemoteDeviceActive ? "Hubungkan ke perangkat" : "Tampilkan panel Sedang Diputar"}
               >
-                {currentTrack.title}
+                {barTrack.title}
               </div>
               <div
                 className="bottom-player-artist"
-                onClick={() => isRemoteDeviceActive ? setDevicePopoverAnchor("bottom") : openTrackArtist(currentTrack)}
+                onClick={(e) => isRemoteDeviceActive ? toggleDevicePopover("bottom", e) : openTrackArtist(barTrack)}
               >
                 {isRemoteDeviceActive
                   ? `Diputar di ${accountDevices.find((d) => d.id === accountPlayer?.deviceId)?.name || "perangkat lain"}`
-                  : currentTrack.artist}
+                  : barTrack.artist}
               </div>
             </div>
             <button
               className="icon-btn bottom-bar-icon-btn"
-              onClick={() => toggleFavoriteTrack(currentTrack)}
-              title={isTrackLiked(currentTrack.id) ? "Hapus dari Liked Bangers" : "Simpan ke Liked Bangers"}
+              onClick={() => toggleFavoriteTrack(barTrack)}
+              title={isTrackLiked(barTrack.id) ? "Hapus dari Liked Bangers" : "Simpan ke Liked Bangers"}
               aria-label="Sukai lagu"
             >
               <Heart
                 size={16}
-                color={isTrackLiked(currentTrack.id) ? "var(--danger)" : "rgba(255,255,255,0.75)"}
-                fill={isTrackLiked(currentTrack.id) ? "var(--danger)" : "none"}
+                color={isTrackLiked(barTrack.id) ? "var(--danger)" : "rgba(255,255,255,0.75)"}
+                fill={isTrackLiked(barTrack.id) ? "var(--danger)" : "none"}
               />
             </button>
           </div>
@@ -2943,16 +3237,16 @@ export default function App() {
           {/* Center: Transport + Progress Bar */}
           <div className="bottom-player-center">
             <div className="bottom-player-controls">
-              <button className="icon-btn bottom-bar-icon-btn" onClick={playPrevious} title="Sebelumnya" aria-label="Sebelumnya">
+              <button className="icon-btn bottom-bar-icon-btn" disabled={isRemoteDeviceActive} onClick={playPrevious} title="Sebelumnya" aria-label="Sebelumnya">
                 <SkipBack size={17} />
               </button>
               <button
                 className="bottom-play-btn"
-                onClick={togglePlayPause}
-                title="Putar / Jeda"
-                aria-label={isPlaying ? "Jeda" : "Putar"}
+                onClick={toggleBarPlaying}
+                title={barPlaying ? "Jeda" : "Putar"}
+                aria-label={barPlaying ? "Jeda" : "Putar"}
               >
-                {isPlaying ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" style={{ marginLeft: 2 }} />}
+                {barPlaying ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" style={{ marginLeft: 2 }} />}
               </button>
               <button className="icon-btn bottom-bar-icon-btn" onClick={playNext} title="Berikutnya" aria-label="Berikutnya">
                 <SkipForward size={17} />
@@ -2972,43 +3266,43 @@ export default function App() {
             </div>
 
             <div className="bottom-progress-row">
-              <span className="mono bottom-time">{formatTime(displayPositionMs)}</span>
+              <span className="mono bottom-time">{formatTime(barPositionMs)}</span>
               <Slider
                 className="bottom-bar-slider bottom-progress-slider"
                 aria-label="Posisi pemutaran"
                 min={0}
                 max={maxSeekMs}
                 step={500}
-                disabled={durationMs <= 0}
-                value={[Math.min(maxSeekMs, Math.max(0, Math.round(displayPositionMs)))]}
+                disabled={barDurationMs <= 0 || isRemoteDeviceActive}
+                value={[Math.min(maxSeekMs, Math.max(0, Math.round(barPositionMs)))]}
                 onValueChange={([v]) => setScrubMs(v)}
                 onValueCommit={([v]) => {
                   setScrubMs(null);
                   seekToMs(v);
                 }}
               />
-              <span className="mono bottom-time">{formatTime(durationMs)}</span>
+              <span className="mono bottom-time">{formatTime(barDurationMs)}</span>
             </div>
           </div>
 
           {/* Right: Download, Lyrics Dock, Queue Dock, Sleep Timer, Volume Slider, Fullscreen */}
           <div className="bottom-player-right">
             <button
-              className={`icon-btn bottom-bar-icon-btn ${findDownloadedTrack(currentTrack.id) ? "active" : ""}`}
-              onClick={() => downloadTrack(currentTrack)}
-              disabled={downloadingIds.includes(currentTrack.id)}
+              className={`icon-btn bottom-bar-icon-btn ${findDownloadedTrack(barTrack.id) ? "active" : ""}`}
+              onClick={() => downloadTrack(barTrack)}
+              disabled={downloadingIds.includes(barTrack.id)}
               title={
-                downloadingIds.includes(currentTrack.id)
+                downloadingIds.includes(barTrack.id)
                   ? "Mengunduh..."
-                  : findDownloadedTrack(currentTrack.id)
+                  : findDownloadedTrack(barTrack.id)
                   ? "Sudah diunduh (klik untuk buka)"
                   : "Unduh lagu"
               }
               aria-label="Unduh lagu"
             >
-              {downloadingIds.includes(currentTrack.id) ? (
+              {downloadingIds.includes(barTrack.id) ? (
                 <Loader2 size={15} className="spin-icon" />
-              ) : findDownloadedTrack(currentTrack.id) ? (
+              ) : findDownloadedTrack(barTrack.id) ? (
                 <Check size={15} />
               ) : (
                 <Download size={15} />

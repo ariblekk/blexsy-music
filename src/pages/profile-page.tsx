@@ -295,7 +295,7 @@ export function ProfilePage({
 
           <div className="profile-card-overlap-right">
             <div className="profile-card-plan-pill" title="Paket aktif: Ultra Pro Max">
-              <img src="/icon.png" alt="" className="profile-card-plan-icon" />
+              <img src="/desktop-icon.png" alt="" className="profile-card-plan-icon" />
               <span>Ultra Pro Max</span>
             </div>
             <button
@@ -341,7 +341,7 @@ export function ProfilePage({
             <div key={label} className="profile-card-stat">
               <div className="profile-card-stat-top">
                 <Icon size={15} className={`profile-card-stat-icon ${tone}`} />
-                <span className="profile-card-stat-val mono">{val}</span>
+                <span className="profile-card-stat-val">{val}</span>
               </div>
               <span className="profile-card-stat-label">{label}</span>
             </div>
@@ -412,12 +412,12 @@ export function ProfilePage({
                                 )
                               }
                             >
-                              <span className="profile-stat-rank mono">{i + 1}</span>
+                              <span className="profile-stat-rank">{i + 1}</span>
                               <span className="profile-stat-text">
                                 <strong>{item.track.title}</strong>
                                 <small>{item.track.artist}</small>
                               </span>
-                              <span className="profile-stat-count mono">{item.playCount}x</span>
+                              <span className="profile-stat-count">{item.playCount}x</span>
                             </button>
                           ))}
                         </div>
@@ -427,11 +427,11 @@ export function ProfilePage({
                           <div className="profile-stats-col-title">Artis Teratas</div>
                           {accountStats.topArtists.slice(0, 5).map((art, i) => (
                             <div key={`${art.name}-${i}`} className="profile-stat-row-item static">
-                              <span className="profile-stat-rank mono">{i + 1}</span>
+                              <span className="profile-stat-rank">{i + 1}</span>
                               <span className="profile-stat-text">
                                 <strong>{art.name}</strong>
                               </span>
-                              <span className="profile-stat-count mono">{art.playCount}x</span>
+                              <span className="profile-stat-count">{art.playCount}x</span>
                             </div>
                           ))}
                         </div>

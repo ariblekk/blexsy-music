@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.blek.blexsy.data.BlexsyAccountManager
+import com.blek.blexsy.data.BlexsyAccountRules
 import com.blek.blexsy.player.BlexsyAudioPlayer
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -80,9 +81,7 @@ fun MiniPlayer(
     includeNavigationBars: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val track by player.currentTrack.collectAsState()
-    val (gradPrimary, gradSecondary) = rememberArtworkGradientColors(track?.image)
-    val dominantColor = gradPrimary
+    val localTrack by player.currentTrack.collectAsState()
     val isPlaying by player.isPlaying.collectAsState()
     val isBuffering by player.isBuffering.collectAsState()
     val accountSession by BlexsyAccountManager.session.collectAsState()
@@ -93,6 +92,11 @@ fun MiniPlayer(
         remotePlayer?.state != null &&
         remotePlayer?.deviceId != null &&
         remotePlayer?.deviceId != accountSession?.deviceId
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val barPlaying = if (isRemoteActive) remotePlayer?.state?.playing == true else isPlaying
+    val track = if (isRemoteActive) remotePlayer?.state?.track else localTrack
+    val (gradPrimary, gradSecondary) = rememberArtworkGradientColors(track?.image)
+    val dominantColor = gradPrimary
     val pos by player.positionMs.collectAsState()
     val dur by player.durationMs.collectAsState()
     val haptic = rememberBlexsyHaptic()
@@ -110,8 +114,19 @@ fun MiniPlayer(
         modifier = modifier
     ) {
         track?.let { currentTrack ->
-            val totalMs = if (dur > 0) dur else (currentTrack.durationMs ?: 0L)
-            val progress = if (totalMs > 0) (pos.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
+            val totalMs = if (!isRemoteActive && dur > 0) dur else (currentTrack.durationMs ?: 0L)
+            val remoteElapsed = androidx.compose.runtime.produceState(0L, remotePlayer, isRemoteActive) {
+                value = 0L
+                if (isRemoteActive && barPlaying) {
+                    val start = android.os.SystemClock.elapsedRealtime()
+                    while (true) {
+                        kotlinx.coroutines.delay(500)
+                        value = android.os.SystemClock.elapsedRealtime() - start
+                    }
+                }
+            }
+            val position = if (isRemoteActive) BlexsyAccountRules.computeSyncedPositionMs(remotePlayer) + (if (barPlaying) remoteElapsed.value else 0L) else pos
+            val progress = if (totalMs > 0) (position.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
 
             Box(
                 modifier = Modifier
@@ -342,8 +357,10 @@ fun MiniPlayer(
 
                         IconButton(
                             onClick = {
-                                if (isRemoteActive && openDeviceConnect != null) openDeviceConnect()
-                                else player.togglePlayPause()
+                                if (isRemoteActive) remotePlayer?.let { snap -> scope.launch {
+                                    runCatching { BlexsyAccountManager.setRemotePlaying(snap, !barPlaying) }
+                                        .onFailure { android.widget.Toast.makeText(context, it.message, android.widget.Toast.LENGTH_SHORT).show() }
+                                } } else player.togglePlayPause()
                             },
                             modifier = Modifier.size(40.dp)
                         ) {
@@ -354,8 +371,8 @@ fun MiniPlayer(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = if (isPlaying) IcPause else IcPlay,
-                                    contentDescription = if (isRemoteActive) "Pindahkan pemutaran ke perangkat ini" else stringResource(if (isPlaying) R.string.player_pause else R.string.player_play),
+                                    imageVector = if (barPlaying) IcPause else IcPlay,
+                                    contentDescription = stringResource(if (barPlaying) R.string.player_pause else R.string.player_play),
                                     tint = BlexsyColors.TextPrimary,
                                     modifier = Modifier.size(26.dp)
                                 )

@@ -60,6 +60,10 @@ class BlexsyMediaService : MediaSessionService() {
                 addSession(newSession)
             }
             mediaSession = newSession
+            // Re-attach the notification to whatever is playing right now. Without this the
+            // media notification can vanish after a handoff (ExoPlayer was paused/emptied
+            // while the other device owned playback) and never come back on its own.
+            refreshNotification(newSession)
             return
         }
 
@@ -95,6 +99,10 @@ class BlexsyMediaService : MediaSessionService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         syncSession()
         return super.onStartCommand(intent, flags, startId)
+    }
+
+    private fun refreshNotification(session: MediaSession) {
+        runCatching { onUpdateNotification(session, session.player.isPlaying) }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =

@@ -1,11 +1,8 @@
 package com.blek.blexsy.ui
 
-import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Matrix
@@ -16,16 +13,14 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -41,21 +36,31 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
@@ -65,6 +70,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout as ComposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -73,6 +79,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -81,6 +89,28 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.res.ResourcesCompat
 import coil3.compose.AsyncImage
 import com.blek.blexsy.R
+import com.blek.blexsy.model.lyricsClip
+import com.blek.blexsy.model.withAudioPadding
+import com.blek.blexsy.model.LyricsClip
+import com.blek.blexsy.model.lyricsHighlightStrength
+import com.blek.blexsy.model.LyricsExportRatio
+import com.blek.blexsy.model.lyricsFrameFit
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import com.blek.blexsy.model.SharedLyricsInactiveAlpha
+import com.blek.blexsy.model.SharedLyricsActiveScaleBoost
+import com.blek.blexsy.model.lyricsActiveScale
+import com.blek.blexsy.model.SharedLyricWord
+import com.blek.blexsy.model.sharedLyricWords
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.CharacterStyle
+import android.text.style.UpdateAppearance
+import com.blek.blexsy.data.InnerTubeService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import com.blek.blexsy.data.BlexsyApiClient
 import com.blek.blexsy.model.LyricLine
 import com.blek.blexsy.model.Track
@@ -97,10 +127,10 @@ private enum class ShareLyricsStep {
     CUSTOMIZE_CARD
 }
 
-private enum class ActiveCustomizeTool {
-    NONE,
-    IMAGE_PICKER
-}
+/** Single M3 expressive shape shared by the preview and the exported brand badge. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun brandBadgeShape(): Shape = MaterialShapes.Cookie9Sided.toShape()
 
 /**
  * Color palette option for the Share Lyrics card.
@@ -124,7 +154,7 @@ private enum class LyricsCardBgSource(val label: String) {
 }
 
 /**
- * Lyric typography preset: Klasik, Lebar, Ramping, Miring.
+ * Shared lyric typography for preview, PNG and MP4.
  */
 private enum class LyricsFontPreset(
     val label: String,
@@ -165,6 +195,14 @@ private enum class LyricsFontPreset(
         scaleX = 1.0f,
         isItalic = true,
         weight = FontWeight.Medium
+    ),
+    TEBAL(
+        label = "Tebal",
+        letterSpacingSp = (-0.3).sp,
+        canvasLetterSpacing = -0.012f,
+        scaleX = 1f,
+        isItalic = false,
+        weight = FontWeight.ExtraBold
     )
 }
 
@@ -172,11 +210,10 @@ private val FontFamilyKlasik = FontFamily(
     Font(R.font.sf_pro_display_bold, FontWeight.Bold)
 )
 private val FontFamilyLebar = FontFamily(
-    Font(R.font.deezer_extrabold, FontWeight.ExtraBold),
-    Font(R.font.deezer_bold, FontWeight.Bold)
+    Font(R.font.sf_pro_display_heavy, FontWeight.ExtraBold),
+    Font(R.font.sf_pro_display_bold, FontWeight.Bold)
 )
 private val FontFamilyRamping = FontFamily(
-    Font(R.font.manrope_variable, FontWeight.SemiBold),
     Font(R.font.sf_pro_display_semibold, FontWeight.SemiBold)
 )
 private val FontFamilyMiring = FontFamily(
@@ -188,6 +225,7 @@ private fun LyricsFontPreset.composeFontFamily(): FontFamily = when (this) {
     LyricsFontPreset.LEBAR -> FontFamilyLebar
     LyricsFontPreset.RAMPING -> FontFamilyRamping
     LyricsFontPreset.MIRING -> FontFamilyMiring
+    LyricsFontPreset.TEBAL -> FontFamilyLebar
 }
 
 private fun LyricsFontPreset.resolveAndroidTypeface(context: Context): Typeface {
@@ -199,8 +237,8 @@ private fun LyricsFontPreset.resolveAndroidTypeface(context: Context): Typeface 
             R.font.sf_pro_display_bold,
             Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         )
-        LyricsFontPreset.LEBAR -> load(
-            R.font.deezer_extrabold,
+        LyricsFontPreset.LEBAR, LyricsFontPreset.TEBAL -> load(
+            R.font.sf_pro_display_heavy,
             Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         )
         LyricsFontPreset.RAMPING -> load(
@@ -346,6 +384,7 @@ private fun updateContiguousSelection(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun LyricsShareCardDialog(
     track: Track,
@@ -354,11 +393,14 @@ fun LyricsShareCardDialog(
     translatedLines: Map<Int, String> = emptyMap(),
     dominantColor: Color,
     api: BlexsyApiClient? = null,
+    onBeforePreview: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = rememberBlexsyHaptic()
+    // Brand badge uses an M3 expressive shape so the app icon matches the rest of the UI language.
+    val brandIconShape = brandBadgeShape()
 
     val selectableLines = remember(lines) {
         lines.mapIndexedNotNull { index, line ->
@@ -375,14 +417,43 @@ fun LyricsShareCardDialog(
     }
 
     var currentStep by remember { mutableStateOf(ShareLyricsStep.CUSTOMIZE_CARD) }
-    var activeTool by remember { mutableStateOf(ActiveCustomizeTool.NONE) }
 
     val hasAnyTranslation = remember(translatedLines) { translatedLines.isNotEmpty() }
+    val sharePrefs = remember(context) { context.getSharedPreferences("blexsy_lyrics_share", Context.MODE_PRIVATE) }
     var includeTranslation by remember { mutableStateOf(false) }
-    var selectedPaletteIndex by remember { mutableIntStateOf(0) }
-    var selectedBgSource by remember { mutableStateOf(LyricsCardBgSource.COLOR) }
-    var selectedFontPreset by remember { mutableStateOf(LyricsFontPreset.KLASIK) }
+    var selectedPaletteIndex by remember { mutableIntStateOf(sharePrefs.getInt("palette", 0).coerceIn(0, 8)) }
+    var selectedBgSource by remember {
+        mutableStateOf(LyricsCardBgSource.entries.firstOrNull { it.name == sharePrefs.getString("background", null) }
+            ?: LyricsCardBgSource.COLOR)
+    }
+    var selectedFontPreset by remember {
+        mutableStateOf(LyricsFontPreset.entries.firstOrNull { it.name == sharePrefs.getString("font", null) }
+            ?: LyricsFontPreset.KLASIK)
+    }
     var isExporting by remember { mutableStateOf(false) }
+    var videoMode by remember { mutableStateOf(false) }
+    var exportError by remember { mutableStateOf<String?>(null) }
+    var exportRatio by remember {
+        mutableStateOf(LyricsExportRatio.entries.firstOrNull { it.name == sharePrefs.getString("ratio", null) }
+            ?: LyricsExportRatio.ORIGINAL)
+    }
+    LaunchedEffect(selectedPaletteIndex, selectedBgSource, selectedFontPreset, exportRatio) {
+        sharePrefs.edit().putInt("palette", selectedPaletteIndex)
+            .putString("background", selectedBgSource.name)
+            .putString("font", selectedFontPreset.name)
+            .putString("ratio", exportRatio.name).apply()
+    }
+    var exportProgress by remember { mutableStateOf<Int?>(null) }
+    var exportJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var legacyStorageGranted by remember {
+        mutableStateOf(android.os.Build.VERSION.SDK_INT >= 29 || ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+    }
+    val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        legacyStorageGranted = granted
+        if (!granted) exportError = "Izinkan akses penyimpanan untuk menyimpan hasil share."
+    }
 
     // Fetch artist banner & artist profile avatar in background
     var artistBannerUrl by remember(track.id) { mutableStateOf<String?>(null) }
@@ -431,6 +502,95 @@ fun LyricsShareCardDialog(
         }
     }
     val scaleStep = lyricScaleStep(chosenLines.sumOf { it.first.length })
+    val clip = remember(lines, selectableLines, selectedPosRange, track.durationMs) {
+        val first = selectableLines.getOrNull(selectedPosRange.first)?.first
+        val last = selectableLines.getOrNull(selectedPosRange.last)?.first
+        if (first == null || last == null) null else lyricsClip(lines, first..last, track.durationMs)
+            ?.withAudioPadding(track.durationMs)
+    }
+    val lineClips = remember(lines, selectableLines, selectedPosRange, track.durationMs) {
+        selectedPosRange.map { position ->
+            selectableLines.getOrNull(position)?.first?.let { index ->
+                lyricsClip(lines, index..index, track.durationMs)
+            }
+        }
+    }
+    val wordTimings = remember(selectableLines, selectedPosRange, lineClips) {
+        selectedPosRange.mapIndexed { index, position ->
+            selectableLines.getOrNull(position)?.second?.let { sharedLyricWords(it, lineClips.getOrNull(index)) }
+                ?: emptyList()
+        }
+    }
+    val previewIdlePositionMs = lineClips.firstOrNull()?.let {
+        it.startMs + minOf(180L, it.durationMs / 2)
+    } ?: clip?.startMs ?: 0L
+    var previewPositionMs by remember(clip, previewIdlePositionMs) { mutableStateOf(previewIdlePositionMs) }
+    LaunchedEffect(clip) {
+        if (clip == null) videoMode = false
+    }
+
+    fun startExport() {
+        if (chosenLines.isEmpty() || isExporting || (videoMode && clip == null)) return
+        if (!legacyStorageGranted) {
+            storagePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        haptic.click()
+        isExporting = true
+        exportProgress = null
+        exportError = null
+        val exportVideo = videoMode
+        val exportClip = clip
+        val exportLines = chosenLines
+        val exportLineClips = if (exportVideo) lineClips else emptyList()
+        val exportWordTimings = if (exportVideo) wordTimings else emptyList()
+        val exportPalette = palette
+        val exportBackground = cardBgImageUrl
+        val exportFont = selectedFontPreset
+        val selectedRatio = exportRatio
+        exportJob = scope.launch {
+            try {
+                val audioUrl = if (exportVideo) {
+                    requireNotNull(exportClip) { "Timestamp lirik tidak tersedia." }
+                    InnerTubeService.resolveTrackStream(context, track)
+                        ?: error("Audio lagu tidak tersedia. Coba lagi atau pilih Gambar.")
+                } else null
+                coroutineContext.ensureActive()
+                val card = renderLyricsCard(context, track, exportLines, exportPalette,
+                    exportBackground, exportFont, brandIconShape, exportLineClips, exportWordTimings, selectedRatio)
+                try {
+                    if (exportVideo) {
+                        exportLyricsVideo(context, card, requireNotNull(audioUrl), requireNotNull(exportClip)) {
+                            exportProgress = it
+                        }
+                    } else withContext(Dispatchers.IO) {
+                        val job = coroutineContext
+                        saveLyricsMedia(context, video = false) { output ->
+                            job.ensureActive()
+                            check(card.bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                            job.ensureActive()
+                        }
+                    }
+                } finally {
+                    card.bitmap.recycle()
+                }
+                coroutineContext.ensureActive()
+                exportProgress = 100
+                Toast.makeText(context, if (exportVideo) "Video disimpan ke galeri" else "Gambar disimpan ke galeri",
+                    Toast.LENGTH_SHORT).show()
+            } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                exportError = "Ekspor terlalu lama. Periksa koneksi dan coba lagi."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                exportError = if (exportVideo) "Gagal membuat video. Periksa koneksi/audio dan coba lagi."
+                    else "Gagal membuat kartu lirik. Coba lagi."
+            } finally {
+                isExporting = false
+                exportJob = null
+            }
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -442,8 +602,6 @@ fun LyricsShareCardDialog(
         BackHandler {
             if (currentStep == ShareLyricsStep.SELECT_LINES) {
                 currentStep = ShareLyricsStep.CUSTOMIZE_CARD
-            } else if (activeTool != ActiveCustomizeTool.NONE) {
-                activeTool = ActiveCustomizeTool.NONE
             } else {
                 onDismiss()
             }
@@ -452,13 +610,7 @@ fun LyricsShareCardDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color(0xFF121214),
-                        0.6f to Color(0xFF1A1A20),
-                        1.0f to Color(0xFF202028)
-                    )
-                )
+                .background(BlexsyColors.Background)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
@@ -478,49 +630,168 @@ fun LyricsShareCardDialog(
                                 .padding(horizontal = 20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            // Top Bar: Back arrow on left, optional translation toggle on right
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                IconButton(
-                                    onClick = onDismiss,
-                                    modifier = Modifier.size(44.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = IcArrowLeft,
-                                        contentDescription = "Kembali",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(26.dp)
-                                    )
+                            // Keep whole tabs centered; narrow headers wrap tabs below actions.
+                            ComposeLayout(
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                content = {
+                                Box {
+                                    IconButton(
+                                        onClick = onDismiss,
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = IcArrowLeft,
+                                            contentDescription = "Kembali",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(26.dp)
+                                        )
+                                    }
                                 }
 
-                                if (hasAnyTranslation) {
-                                    FilterChip(
-                                        selected = includeTranslation,
-                                        onClick = {
-                                            haptic.tick()
-                                            includeTranslation = !includeTranslation
-                                        },
-                                        label = {
+                                // Equal preview slots keep format tabs centered in both modes.
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                Spacer(Modifier.size(48.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .clip(CircleShape)
+                                        .background(BlexsyColors.SurfaceElevated)
+                                        .border(1.dp, BlexsyColors.Hairline, CircleShape)
+                                        .selectableGroup()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf("Gambar", "Video").forEachIndexed { index, label ->
+                                        val selected = videoMode == (index == 1)
+                                        val enabled = !isExporting && (index == 0 || clip != null)
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(if (selected) BlexsyColors.Primary else Color.Transparent)
+                                                .selectable(
+                                                    selected = selected,
+                                                    enabled = enabled,
+                                                    role = Role.Tab,
+                                                    onClick = {
+                                                        haptic.tick()
+                                                        videoMode = index == 1
+                                                        exportError = null
+                                                    }
+                                                )
+                                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
                                             Text(
-                                                text = "Terjemahan",
+                                                text = label,
                                                 fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold
+                                                fontWeight = FontWeight.Bold,
+                                                color = when {
+                                                    !enabled -> Color.White.copy(alpha = 0.35f)
+                                                    selected -> Color.Black
+                                                    else -> Color.White.copy(alpha = 0.85f)
+                                                }
                                             )
                                         }
+                                    }
+                                }
+                                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                                    if (videoMode && !isExporting && clip != null) {
+                                        key(track.id, clip, currentStep) {
+                                            LyricsClipPreview(track, clip, previewIdlePositionMs, onBeforePreview) {
+                                                previewPositionMs = it
+                                            }
+                                        }
+                                    }
+                                }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                                ) {
+                                LyricsToolTip("Ganti aspek: ${exportRatio.label}") {
+                                TextButton(
+                                    onClick = {
+                                        haptic.tick()
+                                        val ratios = LyricsExportRatio.entries
+                                        exportRatio = ratios[(ratios.indexOf(exportRatio) + 1) % ratios.size]
+                                    },
+                                    enabled = !isExporting,
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.textButtonColors(
+                                        containerColor = Color(0xFF282828),
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier.size(48.dp).semantics {
+                                        contentDescription = "Ganti aspek: ${exportRatio.label}"
+                                    }
+                                ) {
+                                    Text(
+                                        when (exportRatio) {
+                                            LyricsExportRatio.ORIGINAL -> "Asli"
+                                            LyricsExportRatio.STORY -> "9:16"
+                                            LyricsExportRatio.POST -> "1:1"
+                                        },
+                                        color = Color.White, fontSize = 11.sp
                                     )
                                 }
+                                }
+                                if (hasAnyTranslation) {
+                                    LyricsToolTip("Terjemahan") {
+                                    IconToggleButton(
+                                        checked = includeTranslation,
+                                        enabled = !isExporting,
+                                        onCheckedChange = {
+                                            haptic.tick()
+                                            includeTranslation = it
+                                        },
+                                        modifier = Modifier.size(48.dp),
+                                        colors = IconButtonDefaults.iconToggleButtonColors(
+                                            contentColor = Color.White,
+                                            checkedContainerColor = BlexsyColors.Primary,
+                                            checkedContentColor = BlexsyColors.OnPrimary
+                                        )
+                                    ) {
+                                        Icon(IcTranslate, contentDescription = "Terjemahan")
+                                    }
+                                    }
+                                }
+                                }
+                                }
+                            ) { measurables, constraints ->
+                                val loose = constraints.copy(minWidth = 0, minHeight = 0)
+                                val back = measurables[0].measure(loose)
+                                val tabs = measurables[1].measure(loose)
+                                val actions = measurables[2].measure(loose)
+                                val gap = 8.dp.roundToPx()
+                                val side = maxOf(back.width, actions.width)
+                                val inline = tabs.width + 2 * (side + gap) <= constraints.maxWidth
+                                val actionHeight = maxOf(back.height, actions.height)
+                                val height = if (inline) maxOf(actionHeight, tabs.height)
+                                    else actionHeight + gap + tabs.height
+                                layout(constraints.maxWidth, height) {
+                                    back.placeRelative(0, (actionHeight - back.height) / 2)
+                                    actions.placeRelative(constraints.maxWidth - actions.width, (actionHeight - actions.height) / 2)
+                                    tabs.placeRelative((constraints.maxWidth - tabs.width) / 2,
+                                        if (inline) (height - tabs.height) / 2 else actionHeight + gap)
+                                }
                             }
+                            if (clip == null) {
+                                Text("Video perlu timestamp awal dan akhir lirik.", color = BlexsyColors.TextSecondary)
+                            }
+                            exportError?.let { Text(it, color = BlexsyColors.Danger) }
 
                             // Center area: The Spotify-style Lyrics Card
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxWidth(),
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp)
+                                    .clipToBounds(),
                                 contentAlignment = Alignment.Center
                             ) {
                                 SpotifyLyricsCardPreview(
@@ -530,69 +801,63 @@ fun LyricsShareCardDialog(
                                     cardBgImageUrl = cardBgImageUrl,
                                     fontPreset = selectedFontPreset,
                                     scaleStep = scaleStep,
+                                    lineClips = if (videoMode) lineClips else emptyList(),
+                                    positionMs = previewPositionMs,
+                                    wordTimings = wordTimings,
+                                    ratio = exportRatio,
                                     onClickCard = {
-                                        haptic.tick()
-                                        currentStep = ShareLyricsStep.SELECT_LINES
+                                        if (!isExporting) {
+                                            haptic.tick()
+                                            currentStep = ShareLyricsStep.SELECT_LINES
+                                        }
                                     }
                                 )
                             }
 
-                            // Sub-picker for Image Source when "gambar" tool is active
-                            if (activeTool == ActiveCustomizeTool.IMAGE_PICKER) {
-                                Row(
-                                    modifier = Modifier
-                                        .padding(bottom = 14.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF16161A))
-                                        .border(1.dp, Color.White.copy(alpha = 0.10f), CircleShape)
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    listOf(
-                                        LyricsCardBgSource.ARTWORK,
-                                        LyricsCardBgSource.ARTIST_BANNER,
-                                        LyricsCardBgSource.ARTIST_PROFILE
-                                    ).forEach { source ->
-                                        val isSelected = selectedBgSource == source
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (isSelected) Color.White else Color.Transparent
-                                                )
-                                                .clickable {
-                                                    haptic.tick()
-                                                    selectedBgSource = source
-                                                }
-                                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                                        ) {
-                                            Text(
-                                                text = source.label,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isSelected) Color.Black else Color.White.copy(alpha = 0.85f)
-                                            )
-                                        }
+                            if (isExporting) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    val progress = exportProgress
+                                    if (progress == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    else LinearProgressIndicator(
+                                        progress = { progress / 100f }, modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Text(
+                                        if (progress == null) "Menyiapkan ekspor…" else "Mengekspor $progress%",
+                                        color = Color.White, fontSize = 12.sp
+                                    )
+                                    TextButton(onClick = { exportJob?.cancel() }) {
+                                        Text("Batal", color = Color.White)
                                     }
                                 }
                             }
 
-                            // 4 Square Rounded Tool Buttons: warna | gambar | teks | lirik
+                            // Background choices share one group; other tools remain separate buttons.
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 24.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                            Row(
+                                modifier = Modifier.weight(1f, fill = false)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier.clip(CircleShape)
+                                        .background(Color(0xFF282828))
+                                        .selectableGroup(),
+                                    horizontalArrangement = Arrangement.spacedBy(0.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                 // 1. WARNA (cycles through color palettes & sets BG to COLOR)
-                                SpotifyToolButton(
+                                LyricsToolButton(
                                     label = "warna",
-                                    isSelected = selectedBgSource == LyricsCardBgSource.COLOR && activeTool == ActiveCustomizeTool.NONE,
+                                    grouped = true,
+                                    enabled = !isExporting,
+                                    isSelected = selectedBgSource == LyricsCardBgSource.COLOR,
                                     onClick = {
                                         haptic.tick()
-                                        activeTool = ActiveCustomizeTool.NONE
                                         if (selectedBgSource != LyricsCardBgSource.COLOR) {
                                             selectedBgSource = LyricsCardBgSource.COLOR
                                         } else {
@@ -610,36 +875,31 @@ fun LyricsShareCardDialog(
                                 }
 
                                 // 2. GAMBAR (switches to image BG & toggles Artwork / Banner Artis / Profil Artis)
-                                SpotifyToolButton(
-                                    label = "gambar",
-                                    isSelected = selectedBgSource != LyricsCardBgSource.COLOR || activeTool == ActiveCustomizeTool.IMAGE_PICKER,
+                                LyricsToolButton(
+                                    label = "Gambar: ${if (selectedBgSource == LyricsCardBgSource.COLOR) LyricsCardBgSource.ARTWORK.label else selectedBgSource.label}",
+                                    grouped = true,
+                                    enabled = !isExporting,
+                                    isSelected = selectedBgSource != LyricsCardBgSource.COLOR,
                                     onClick = {
                                         haptic.tick()
-                                        if (selectedBgSource == LyricsCardBgSource.COLOR) {
-                                            selectedBgSource = LyricsCardBgSource.ARTWORK
-                                            activeTool = ActiveCustomizeTool.IMAGE_PICKER
-                                        } else if (activeTool != ActiveCustomizeTool.IMAGE_PICKER) {
-                                            activeTool = ActiveCustomizeTool.IMAGE_PICKER
-                                        } else {
-                                            // Cycle Artwork -> Banner Artis -> Profil Artis
-                                            selectedBgSource = when (selectedBgSource) {
-                                                LyricsCardBgSource.ARTWORK -> LyricsCardBgSource.ARTIST_BANNER
-                                                LyricsCardBgSource.ARTIST_BANNER -> LyricsCardBgSource.ARTIST_PROFILE
-                                                else -> LyricsCardBgSource.ARTWORK
-                                            }
+                                        selectedBgSource = when (selectedBgSource) {
+                                            LyricsCardBgSource.ARTWORK -> LyricsCardBgSource.ARTIST_BANNER
+                                            LyricsCardBgSource.ARTIST_BANNER -> LyricsCardBgSource.ARTIST_PROFILE
+                                            else -> LyricsCardBgSource.ARTWORK
                                         }
                                     }
                                 ) {
                                     LandscapeImageToolIcon()
                                 }
+                                }
 
-                                // 3. TEKS (cycles font: Klasik -> Lebar -> Ramping -> Miring)
-                                SpotifyToolButton(
-                                    label = selectedFontPreset.label.lowercase(),
+                                // 3. TEKS (cycles available font presets)
+                                LyricsToolButton(
+                                    label = "Font: ${selectedFontPreset.label}",
+                                    enabled = !isExporting,
                                     isSelected = false,
                                     onClick = {
                                         haptic.tick()
-                                        activeTool = ActiveCustomizeTool.NONE
                                         val allPresets = LyricsFontPreset.entries
                                         val nextIdx = (allPresets.indexOf(selectedFontPreset) + 1) % allPresets.size
                                         selectedFontPreset = allPresets[nextIdx]
@@ -664,12 +924,12 @@ fun LyricsShareCardDialog(
                                 }
 
                                 // 4. LIRIK (opens contiguous lyric line selector)
-                                SpotifyToolButton(
+                                LyricsToolButton(
                                     label = "lirik",
+                                    enabled = !isExporting,
                                     isSelected = false,
                                     onClick = {
                                         haptic.tick()
-                                        activeTool = ActiveCustomizeTool.NONE
                                         currentStep = ShareLyricsStep.SELECT_LINES
                                     }
                                 ) {
@@ -677,47 +937,18 @@ fun LyricsShareCardDialog(
                                 }
                             }
 
-                            // Bottom White Pill Button "Selesai"
-                            Button(
-                                onClick = {
-                                    if (chosenLines.isEmpty() || isExporting) return@Button
-                                    haptic.click()
-                                    isExporting = true
-                                    scope.launch {
-                                        val uri = renderAndSaveLyricsCard(
-                                            context = context,
-                                            track = track,
-                                            lines = chosenLines,
-                                            palette = palette,
-                                            cardBgImageUrl = cardBgImageUrl,
-                                            fontPreset = selectedFontPreset,
-                                            appName = BlexsyThemeConfig.appName
-                                        )
-                                        isExporting = false
-                                        if (uri != null) {
-                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "image/png"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                putExtra(
-                                                    Intent.EXTRA_TEXT,
-                                                    "\"${chosenLines.joinToString(" / ") { it.first }}\" — ${track.displayTitle} • ${track.artist}"
-                                                )
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            context.startActivity(Intent.createChooser(shareIntent, "Bagikan Lirik"))
-                                        } else {
-                                            Toast.makeText(context, "Gagal membuat kartu lirik", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                },
-                                enabled = !isExporting && chosenLines.isNotEmpty(),
+                            LyricsToolTip(if (videoMode) "Unduh video" else "Unduh gambar") {
+                            FilledIconButton(
+                                onClick = { startExport() },
+                                enabled = !isExporting && chosenLines.isNotEmpty() && (!videoMode || clip != null),
                                 shape = CircleShape,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color.White,
-                                    contentColor = Color.Black
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = BlexsyColors.Primary,
+                                    contentColor = BlexsyColors.OnPrimary
                                 ),
-                                contentPadding = PaddingValues(horizontal = 36.dp, vertical = 14.dp),
-                                modifier = Modifier.padding(bottom = 26.dp)
+                                modifier = Modifier.size(60.dp).semantics {
+                                    contentDescription = if (videoMode) "Unduh video lirik" else "Unduh gambar lirik"
+                                }
                             ) {
                                 if (isExporting) {
                                     CircularProgressIndicator(
@@ -726,13 +957,10 @@ fun LyricsShareCardDialog(
                                         strokeWidth = 2.dp
                                     )
                                 } else {
-                                    Text(
-                                        text = "Selesai",
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.Black
-                                    )
+                                    DownloadLyricsIcon()
                                 }
+                            }
+                            }
                             }
                         }
                     }
@@ -805,7 +1033,7 @@ fun LyricsShareCardDialog(
                                             .clip(RoundedCornerShape(14.dp))
                                             .background(
                                                 when {
-                                                    isSelected -> Color.White.copy(alpha = 0.16f)
+                                                    isSelected -> BlexsyColors.PrimaryDim
                                                     isAdjacent -> Color.White.copy(alpha = 0.05f)
                                                     else -> Color.Transparent
                                                 }
@@ -813,7 +1041,7 @@ fun LyricsShareCardDialog(
                                             .border(
                                                 width = if (isSelected) 1.5.dp else 1.dp,
                                                 color = when {
-                                                    isSelected -> Color.White
+                                                    isSelected -> BlexsyColors.Primary
                                                     isAdjacent -> Color.White.copy(alpha = 0.15f)
                                                     else -> Color.Transparent
                                                 },
@@ -863,8 +1091,8 @@ fun LyricsShareCardDialog(
                                     },
                                     shape = CircleShape,
                                     colors = ButtonDefaults.buttonColors(
-                                        containerColor = Color.White,
-                                        contentColor = Color.Black
+                                        containerColor = BlexsyColors.Primary,
+                                        contentColor = BlexsyColors.OnPrimary
                                     ),
                                     contentPadding = PaddingValues(horizontal = 36.dp, vertical = 14.dp)
                                 ) {
@@ -885,42 +1113,56 @@ fun LyricsShareCardDialog(
 }
 
 @Composable
-private fun SpotifyToolButton(
+private fun DownloadLyricsIcon() {
+    ComposeCanvas(Modifier.size(24.dp)) {
+        val ink = BlexsyColors.OnPrimary
+        val stroke = 2.dp.toPx()
+        drawLine(ink, Offset(size.width * 0.5f, size.height * 0.12f), Offset(size.width * 0.5f, size.height * 0.65f), stroke)
+        drawLine(ink, Offset(size.width * 0.28f, size.height * 0.44f), Offset(size.width * 0.5f, size.height * 0.65f), stroke)
+        drawLine(ink, Offset(size.width * 0.72f, size.height * 0.44f), Offset(size.width * 0.5f, size.height * 0.65f), stroke)
+        drawLine(ink, Offset(size.width * 0.18f, size.height * 0.85f), Offset(size.width * 0.82f, size.height * 0.85f), stroke)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun LyricsToolTip(label: String, content: @Composable () -> Unit) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(positioning = TooltipAnchorPosition.Above),
+        tooltip = { PlainTooltip { Text(label, style = BlexsyTypography.Caption) } },
+        state = rememberTooltipState(),
+        content = content
+    )
+}
+
+@Composable
+private fun LyricsToolButton(
     label: String,
     isSelected: Boolean,
+    grouped: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     iconContent: @Composable () -> Unit
 ) {
-    Column(
+    LyricsToolTip(label) {
+    Box(
         modifier = Modifier
-            .size(width = 74.dp, height = 78.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xFF141417))
-            .border(
-                width = if (isSelected) 1.5.dp else 0.dp,
-                color = if (isSelected) Color.White.copy(alpha = 0.55f) else Color.Transparent,
-                shape = RoundedCornerShape(16.dp)
-            )
-            .clickable(onClick = onClick)
-            .padding(vertical = 10.dp, horizontal = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
+            .size(60.dp)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.35f }
+            .clip(CircleShape)
+            .background(when {
+                isSelected -> BlexsyColors.PrimaryDim
+                grouped -> Color.Transparent
+                else -> Color(0xFF282828)
+            })
+            .semantics { contentDescription = label }
+            .then(if (grouped) Modifier.selectable(
+                selected = isSelected, enabled = enabled, role = Role.RadioButton, onClick = onClick
+            ) else Modifier.clickable(enabled = enabled, onClick = onClick)),
+        contentAlignment = Alignment.Center
     ) {
-        Box(
-            modifier = Modifier.size(30.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            iconContent()
-        }
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = Color.White.copy(alpha = 0.90f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
-        )
+        iconContent()
+    }
     }
 }
 
@@ -990,11 +1232,9 @@ private fun StickerLyricsToolIcon() {
 }
 
 /**
- * Authentic Spotify Lyrics Card preview matching the uploaded design:
- * - Top row: `[Rounded Album Art] [Song Title (Bold) / Lagu · Artist Name]`
- * - Center body: Bold left-aligned consecutive lyrics
- * - Bottom-left footer: `[Logo + App Name]`
+ * Lyrics-first card with a compact footer: app icon | artwork, title and artist.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SpotifyLyricsCardPreview(
     track: Track,
@@ -1003,8 +1243,13 @@ private fun SpotifyLyricsCardPreview(
     cardBgImageUrl: String?,
     fontPreset: LyricsFontPreset,
     scaleStep: Int,
+    lineClips: List<LyricsClip?>,
+    positionMs: Long,
+    wordTimings: List<List<SharedLyricWord>>,
+    ratio: LyricsExportRatio,
     onClickCard: () -> Unit
 ) {
+    val brandIconShape = brandBadgeShape()
     val lyricSize = when (scaleStep) {
         0 -> 26.sp
         1 -> 23.sp
@@ -1019,9 +1264,22 @@ private fun SpotifyLyricsCardPreview(
 
     Box(
         modifier = Modifier
-            .fillMaxWidth(0.88f)
             .widthIn(max = 380.dp)
-            .shadow(20.dp, RoundedCornerShape(18.dp), clip = false)
+            .layout { measurable, constraints ->
+                // Measure once at a stable design width, then fit the entire frame in the preview slot.
+                val content = measurable.measure(Constraints.fixedWidth(320.dp.roundToPx()))
+                val scale = minOf(
+                    constraints.maxWidth.toFloat() / content.width,
+                    if (constraints.hasBoundedHeight) constraints.maxHeight.toFloat() / content.height else 1f
+                )
+                layout((content.width * scale).toInt(), (content.height * scale).toInt()) {
+                    content.placeRelativeWithLayer(0, 0) {
+                        scaleX = scale
+                        scaleY = scale
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
+                }
+            }
             .clip(RoundedCornerShape(18.dp))
             .background(Brush.verticalGradient(listOf(palette.cardTop, palette.cardBottom)))
             .clickable(onClick = onClickCard)
@@ -1039,66 +1297,50 @@ private fun SpotifyLyricsCardPreview(
                     .matchParentSize()
                     .background(
                         Brush.verticalGradient(
-                            0.00f to Color.Black.copy(alpha = 0.45f),
-                            0.50f to Color.Black.copy(alpha = 0.55f),
-                            1.00f to Color.Black.copy(alpha = 0.78f)
+                            0.00f to Color.Black.copy(alpha = 0.55f),
+                            0.50f to Color.Black.copy(alpha = 0.65f),
+                            1.00f to Color.Black.copy(alpha = 0.82f)
                         )
                     )
             )
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 22.dp, vertical = 22.dp)
-        ) {
-            // 1. TOP HEADER: Album Cover + Title & "Lagu · Artist"
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CoverImage(
-                    url = track.image,
-                    size = 42,
-                    shapeRadius = 6
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track.displayTitle,
-                        style = BlexsyTypography.Title.copy(
-                            fontSize = 14.sp,
-                            lineHeight = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = effectiveTextColor
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(1.dp))
-                    Text(
-                        text = "Lagu • ${track.artist}",
-                        style = BlexsyTypography.Caption.copy(
-                            fontSize = 12.sp,
-                            lineHeight = 15.sp,
-                            color = effectiveSecondaryColor
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+        if (hasImageBg) {
+            ComposeCanvas(Modifier.matchParentSize()) {
+                drawIntoCanvas {
+                    drawLyricsImageGrain(it.nativeCanvas, size.width, size.height)
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(22.dp))
-
-            // 2. CENTER BODY: Big Bold Consecutive Lyrics
+        ComposeLayout(
+            modifier = Modifier.fillMaxWidth(),
+            content = {
+            // Lyrics lead; song metadata lives beside the brand in the footer.
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                lines.forEach { (lyricText, transText) ->
+                lines.forEachIndexed { index, (lyricText, transText) ->
+                    val strength = if (lineClips.isEmpty()) 1f else lineClips.getOrNull(index)?.let {
+                        lyricsHighlightStrength(it, positionMs)
+                    } ?: 0f
+                    val lineAlpha = if (lineClips.isEmpty()) 1f else SharedLyricsInactiveAlpha + (1f - SharedLyricsInactiveAlpha) * strength
+                    val activeScale = lyricsActiveScale(lineClips.getOrNull(index), positionMs)
+                    val words = wordTimings.getOrNull(index).orEmpty()
+                    val lineClip = lineClips.getOrNull(index)
+                    val wordActive = lineClip != null && words.isNotEmpty()
+                    val annotated = buildAnnotatedString {
+                        append(lyricText)
+                        if (wordActive) {
+                            words.forEach { word ->
+                                val alpha = word.alpha(requireNotNull(lineClip), positionMs)
+                                addStyle(SpanStyle(color = effectiveTextColor.copy(alpha = effectiveTextColor.alpha * alpha)), word.start, word.end)
+                            }
+                        }
+                    }
                     Text(
-                        text = lyricText,
+                        text = annotated,
                         style = BlexsyTypography.Display.copy(
                             fontFamily = fontPreset.composeFontFamily(),
                             fontStyle = if (fontPreset.isItalic) FontStyle.Italic else FontStyle.Normal,
@@ -1108,10 +1350,13 @@ private fun SpotifyLyricsCardPreview(
                             letterSpacing = fontPreset.letterSpacingSp,
                             color = effectiveTextColor
                         ),
-                        modifier = Modifier.graphicsLayer {
-                            scaleX = fontPreset.scaleX
-                            transformOrigin = TransformOrigin(0f, 0.5f)
-                        }
+                        modifier = Modifier
+                            .graphicsLayer {
+                                alpha = if (wordActive) 1f else lineAlpha
+                                scaleX = fontPreset.scaleX * activeScale
+                                scaleY = activeScale
+                                transformOrigin = TransformOrigin(0f, 0.5f)
+                            }
                     )
                     if (!transText.isNullOrBlank()) {
                         Text(
@@ -1122,39 +1367,90 @@ private fun SpotifyLyricsCardPreview(
                                 lineHeight = translationSize * 1.22f,
                                 fontWeight = FontWeight.Medium,
                                 color = effectiveSecondaryColor
-                            )
+                            ),
+                            modifier = Modifier.graphicsLayer { alpha = lineAlpha }
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(26.dp))
-
-            // 3. BOTTOM-LEFT BRAND FOOTER (App Launcher Icon only, larger with subtle rounded corners)
-            AppLauncherIcon(
-                size = 32.dp,
-                shape = RoundedCornerShape(7.dp)
-            )
+            // Shared footer: brand | artwork + song metadata.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppLauncherIcon(
+                    size = 36.dp,
+                    shape = brandIconShape
+                )
+                Spacer(Modifier.width(12.dp))
+                Box(Modifier.width(1.dp).height(24.dp).background(effectiveSecondaryColor.copy(alpha = 0.35f)))
+                Spacer(Modifier.width(12.dp))
+                CoverImage(url = track.image, size = 36, shapeRadius = 6)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = track.displayTitle,
+                        style = BlexsyTypography.Title.copy(
+                            fontSize = 13.sp, lineHeight = 16.sp,
+                            fontWeight = FontWeight.Bold, color = effectiveTextColor
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = track.artist,
+                        style = BlexsyTypography.Caption.copy(
+                            fontSize = 11.sp, lineHeight = 14.sp, color = effectiveSecondaryColor
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            }
+        ) { measurables, constraints ->
+            val pad = 22.dp.roundToPx()
+            val gap = 26.dp.roundToPx()
+            val inner = Constraints.fixedWidth((constraints.maxWidth - pad * 2).coerceAtLeast(1))
+            val lyrics = measurables[0].measure(inner)
+            val footer = measurables[1].measure(inner)
+            val naturalHeight = pad * 2 + lyrics.height + gap + footer.height
+            val fit = lyricsFrameFit(constraints.maxWidth, naturalHeight, ratio)
+            val available = (fit.height - pad * 2 - footer.height - gap).coerceAtLeast(1)
+            val lyricScale = minOf(1f, available.toFloat() / lyrics.height.coerceAtLeast(1))
+            layout(fit.width, fit.height) {
+                lyrics.placeRelativeWithLayer(
+                    pad + ((lyrics.width - lyrics.width * lyricScale) / 2f).toInt(),
+                    pad + ((available - lyrics.height * lyricScale) / 2f).toInt()
+                ) {
+                    scaleX = lyricScale
+                    scaleY = lyricScale
+                    transformOrigin = TransformOrigin(0f, 0f)
+                }
+                footer.placeRelative(pad, fit.height - pad - footer.height)
+            }
         }
     }
 }
 
 /**
- * Renders the 1080×1920 story image matching the Spotify Lyrics Share Card layout:
- * - Top inside card: `[Rounded Album Art] [Song Title / Lagu • Artist]`
- * - Middle inside card: Big bold consecutive lyrics with chosen [fontPreset]
- * - Bottom-left inside card: `[Brand Circle Icon + App Name]`
+ * Renders a 1080px-wide card shared by PNG and MP4 export:
+ * - Selected lyrics lead, using [fontPreset].
+ * - Footer: app icon clipped to [brandShape] | artwork, title and artist.
  */
-private suspend fun renderAndSaveLyricsCard(
+private suspend fun renderLyricsCard(
     context: Context,
     track: Track,
     lines: List<Pair<String, String?>>,
     palette: LyricsCardPalette,
     cardBgImageUrl: String?,
     fontPreset: LyricsFontPreset,
-    appName: String
-): Uri? = withContext(Dispatchers.IO) {
-    runCatching {
+    brandShape: Shape,
+    lineClips: List<LyricsClip?> = emptyList(),
+    wordTimings: List<List<SharedLyricWord>> = emptyList(),
+    ratio: LyricsExportRatio = LyricsExportRatio.ORIGINAL
+): LyricsCardRender = withContext(Dispatchers.IO) {
         val cardWidth = 1080
         val pad = 80
         val rawTextWidth = cardWidth - pad * 2
@@ -1191,8 +1487,16 @@ private suspend fun renderAndSaveLyricsCard(
             typeface = displayMedium
         }
 
-        val blocks = lines.map { (lyric, trans) ->
-            val l = StaticLayout.Builder.obtain(lyric, 0, lyric.length, lyricPaint, rawTextWidth)
+        val wordSpans = lines.mapIndexed { index, _ ->
+            wordTimings.getOrNull(index).orEmpty().map { word -> word to LyricsWordAlphaSpan() }
+        }
+        val blocks = lines.mapIndexed { index, (lyric, trans) ->
+            val styledLyric = SpannableString(lyric).apply {
+                wordSpans[index].forEach { (word, span) ->
+                    setSpan(span, word.start, word.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+            val l = StaticLayout.Builder.obtain(styledLyric, 0, styledLyric.length, lyricPaint, rawTextWidth)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
                 .setLineSpacing(0f, 1.12f)
                 .setIncludePad(false)
@@ -1216,16 +1520,17 @@ private suspend fun renderAndSaveLyricsCard(
             if (i < blocks.lastIndex) lyricsHeight += blockGap
         }
 
-        val headerArtSize = 124
-        val headerToLyricsGap = 72
+        val footerArtSize = 108
         val lyricsToBrandGap = 84
-        val brandRowHeight = 84
-        val cardHeight = pad + headerArtSize + headerToLyricsGap + lyricsHeight + lyricsToBrandGap + brandRowHeight + pad
+        val brandRowHeight = 108
+        val cardHeight = pad + lyricsHeight + lyricsToBrandGap + brandRowHeight + pad
 
         val cardRect = RectF(0f, 0f, cardWidth.toFloat(), cardHeight.toFloat())
         val radius = 56f
 
-        val bitmap = Bitmap.createBitmap(cardWidth, cardHeight, Bitmap.Config.ARGB_8888)
+        val fit = lyricsFrameFit(cardWidth, cardHeight, ratio)
+        val frameRect = RectF(0f, 0f, fit.width.toFloat(), fit.height.toFloat())
+        val bitmap = Bitmap.createBitmap(fit.width, fit.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val trackArtwork = fetchTrackBitmap(track.image.toHighResArtwork() ?: track.image)
         val cardBgBitmap = if (hasImageBg) {
@@ -1240,133 +1545,182 @@ private suspend fun renderAndSaveLyricsCard(
         if (cardBgBitmap != null) {
             val roundedCardImg = createCenterCropRoundedBitmap(
                 src = cardBgBitmap,
-                targetW = cardWidth,
-                targetH = cardHeight,
+                targetW = fit.width,
+                targetH = fit.height,
                 cornerRadius = radius
             )
             canvas.drawBitmap(roundedCardImg, 0f, 0f, null)
 
             val overlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
-                    0f, 0f, 0f, cardHeight.toFloat(),
+                    0f, 0f, 0f, fit.height.toFloat(),
                     intArrayOf(
-                        android.graphics.Color.argb(115, 0, 0, 0),
                         android.graphics.Color.argb(140, 0, 0, 0),
-                        android.graphics.Color.argb(198, 0, 0, 0)
+                        android.graphics.Color.argb(166, 0, 0, 0),
+                        android.graphics.Color.argb(209, 0, 0, 0)
                     ),
                     floatArrayOf(0f, 0.5f, 1f),
                     Shader.TileMode.CLAMP
                 )
             }
-            canvas.drawRoundRect(cardRect, radius, radius, overlayPaint)
+            canvas.drawRoundRect(frameRect, radius, radius, overlayPaint)
+            drawLyricsImageGrain(canvas, fit.width.toFloat(), fit.height.toFloat())
+            roundedCardImg.recycle()
         } else {
             val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
-                    0f, 0f, 0f, cardHeight.toFloat(),
+                    0f, 0f, 0f, fit.height.toFloat(),
                     palette.cardTop.toArgb(),
                     palette.cardBottom.toArgb(),
                     Shader.TileMode.CLAMP
                 )
             }
-            canvas.drawRoundRect(cardRect, radius, radius, cardPaint)
+            canvas.drawRoundRect(frameRect, radius, radius, cardPaint)
         }
 
-        // 2. TOP HEADER ROW: Album Cover + Title & "Lagu • Artist"
+        val availableLyricsHeight = (fit.height - pad * 2 - brandRowHeight - lyricsToBrandGap).coerceAtLeast(1)
+        val lyricScale = minOf(1f, availableLyricsHeight.toFloat() / lyricsHeight.coerceAtLeast(1))
+
+        // 2. Lyrics start at the top; footer is drawn after all selected lines.
         val contentX = pad.toFloat()
-        val headerTop = pad.toFloat()
-        val artRect = RectF(contentX, headerTop, contentX + headerArtSize, headerTop + headerArtSize)
-        if (trackArtwork != null) {
-            canvas.drawBitmap(createRoundedBitmap(trackArtwork, headerArtSize, 18f), contentX, headerTop, null)
-        } else {
-            val ph = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.argb(60, 255, 255, 255) }
-            canvas.drawRoundRect(artRect, 18f, 18f, ph)
-        }
-
-        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = effectiveTextColor.toArgb()
-            textSize = 42f
-            typeface = textBold
-        }
-        val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = effectiveSecondaryColor.toArgb()
-            textSize = 36f
-            typeface = textRegular
-        }
-        val metaX = contentX + headerArtSize + 32f
-        val metaWidth = (cardRect.right - pad - metaX).coerceAtLeast(140f)
-        val titleText = TextUtils.ellipsize(track.displayTitle, titlePaint, metaWidth, TextUtils.TruncateAt.END).toString()
-        val subtitleText = TextUtils.ellipsize("Lagu • ${track.artist}", artistPaint, metaWidth, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(titleText, metaX, headerTop + 52f, titlePaint)
-        canvas.drawText(subtitleText, metaX, headerTop + 102f, artistPaint)
-
-        // 3. MIDDLE LYRICS
-        var cursorY = headerTop + headerArtSize + headerToLyricsGap
-        blocks.forEachIndexed { i, (l, t) ->
-            canvas.save()
-            canvas.translate(contentX, cursorY)
-            l.draw(canvas)
-            canvas.restore()
-            cursorY += l.height
-            if (t != null) {
-                cursorY += transGap
-                canvas.save()
-                canvas.translate(contentX, cursorY)
-                t.draw(canvas)
-                canvas.restore()
-                cursorY += t.height
+        fun drawLyrics(target: Canvas, positionMs: Long?) {
+            target.save()
+            target.translate(
+                (rawTextWidth - rawTextWidth * lyricScale) / 2f,
+                (availableLyricsHeight - lyricsHeight * lyricScale) / 2f
+            )
+            target.scale(lyricScale, lyricScale, contentX, pad.toFloat())
+            var cursorY = pad.toFloat()
+            blocks.forEachIndexed { index, (lyric, translation) ->
+                val strength = if (positionMs == null) 1f else lineClips.getOrNull(index)?.let {
+                    lyricsHighlightStrength(it, positionMs)
+                } ?: 0f
+                val lineClip = lineClips.getOrNull(index)
+                val wordActive = positionMs != null && lineClip != null && wordSpans[index].isNotEmpty()
+                wordSpans[index].forEach { (word, span) ->
+                    span.alpha = if (wordActive) word.alpha(requireNotNull(lineClip), requireNotNull(positionMs)) else 1f
+                }
+                val alpha = if (positionMs == null || wordActive) 1f
+                    else SharedLyricsInactiveAlpha + (1f - SharedLyricsInactiveAlpha) * strength
+                val activeScale = if (positionMs == null) 1f else lyricsActiveScale(lineClip, positionMs)
+                val blockHeight = lyric.height + (translation?.let { transGap + it.height } ?: 0)
+                val scalePadding = maxOf(rawTextWidth, lyric.height) * SharedLyricsActiveScaleBoost
+                val layer = target.saveLayerAlpha(
+                    contentX, cursorY - scalePadding,
+                    cardRect.right - pad + scalePadding,
+                    cursorY + blockHeight + scalePadding,
+                    (alpha * 255).toInt()
+                )
+                target.translate(contentX, cursorY)
+                target.save()
+                target.scale(activeScale, activeScale, 0f, lyric.height / 2f)
+                lyric.draw(target)
+                target.restore()
+                if (translation != null) {
+                    target.translate(0f, (lyric.height + transGap).toFloat())
+                    translation.draw(target)
+                }
+                target.restoreToCount(layer)
+                cursorY += blockHeight + blockGap
             }
-            if (i < blocks.lastIndex) cursorY += blockGap
+            target.restore()
         }
+        if (lineClips.isEmpty()) drawLyrics(canvas, null)
 
-        // 4. BOTTOM-LEFT BRAND FOOTER (App Launcher Icon only, larger with subtle rounded corners)
-        val brandCenterY = cardRect.bottom - pad - brandRowHeight / 2f
-        val iconSizePx = 84
-        val iconCornerRadiusPx = 18f
-        val appIconBitmap = runCatching {
-            val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
-                ?: ContextCompat.getDrawable(context, R.mipmap.ic_launcher_round)
+        // 4. BOTTOM-LEFT BRAND BADGE: launcher icon clipped to the M3 expressive shape.
+        val brandCenterY = frameRect.bottom - pad - brandRowHeight / 2f
+        val iconSizePx = footerArtSize
+        val iconDensity = Density(context.resources.displayMetrics.density)
+        val iconPath = brandShape.toPath(iconSizePx, iconDensity).asAndroidPath()
+        val iconBitmap = runCatching {
+            val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher_round)
+                ?: ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
                 ?: context.packageManager.getApplicationIcon(context.applicationInfo)
             val rawBmp = Bitmap.createBitmap(iconSizePx, iconSizePx, Bitmap.Config.ARGB_8888)
             val iconCanvas = Canvas(rawBmp)
             drawable.setBounds(0, 0, iconSizePx, iconSizePx)
             drawable.draw(iconCanvas)
-            createRoundedBitmap(rawBmp, iconSizePx, iconCornerRadiusPx)
+            rawBmp
         }.getOrNull()
 
-        if (appIconBitmap != null) {
-            canvas.drawBitmap(appIconBitmap, contentX, brandCenterY - iconSizePx / 2f, null)
+        canvas.save()
+        canvas.translate(contentX, brandCenterY - iconSizePx / 2f)
+        canvas.clipPath(iconPath)
+        if (iconBitmap != null) {
+            canvas.drawBitmap(iconBitmap, 0f, 0f, null)
         } else {
-            val badgeRect = RectF(
-                contentX,
-                brandCenterY - iconSizePx / 2f,
-                contentX + iconSizePx,
-                brandCenterY + iconSizePx / 2f
-            )
             val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = effectiveTextColor.toArgb()
             }
-            canvas.drawRoundRect(badgeRect, iconCornerRadiusPx, iconCornerRadiusPx, badgePaint)
+            canvas.drawPath(iconPath, badgePaint)
         }
+        canvas.restore()
 
-        // 5. Save to MediaStore as PNG so rounded corners stay clean without blank outer canvas
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "BLEXSY_LYRICS_${System.currentTimeMillis()}.png")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Blexsy")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+        // Footer separator, artwork and metadata mirror the Compose preview.
+        val separatorX = contentX + iconSizePx + 36f
+        val separatorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = effectiveSecondaryColor.copy(alpha = 0.35f).toArgb()
+        }
+        canvas.drawRect(separatorX, brandCenterY - 36f, separatorX + 3f, brandCenterY + 36f, separatorPaint)
+        val artX = separatorX + 3f + 36f
+        val artTop = brandCenterY - footerArtSize / 2f
+        if (trackArtwork != null) {
+            canvas.drawBitmap(createRoundedBitmap(trackArtwork, footerArtSize, 18f), artX, artTop, null)
+        } else {
+            val placeholder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = effectiveSecondaryColor.copy(alpha = 0.2f).toArgb()
             }
+            canvas.drawRoundRect(RectF(artX, artTop, artX + footerArtSize, artTop + footerArtSize), 18f, 18f, placeholder)
         }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
-        resolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = effectiveTextColor.toArgb()
+            textSize = 39f
+            typeface = textBold
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+        val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = effectiveSecondaryColor.toArgb()
+            textSize = 33f
+            typeface = textRegular
         }
-        uri
-    }.getOrNull()
+        val metaX = artX + footerArtSize + 30f
+        val metaWidth = cardRect.right - pad - metaX
+        val titleText = TextUtils.ellipsize(track.displayTitle, titlePaint, metaWidth, TextUtils.TruncateAt.END).toString()
+        val artistText = TextUtils.ellipsize(track.artist, artistPaint, metaWidth, TextUtils.TruncateAt.END).toString()
+        canvas.drawText(titleText, metaX, brandCenterY - 5f, titlePaint)
+        canvas.drawText(artistText, metaX, brandCenterY + 39f, artistPaint)
+
+        LyricsCardRender(bitmap, if (lineClips.isEmpty()) null else { target, positionMs ->
+            drawLyrics(target, positionMs)
+        })
+}
+
+// Draw-only spans keep shaping/wrapping stable while changing each word every video frame.
+private class LyricsWordAlphaSpan : CharacterStyle(), UpdateAppearance {
+    var alpha = 1f
+    override fun updateDrawState(paint: TextPaint) {
+        paint.alpha = (paint.alpha * alpha).toInt()
+    }
+}
+
+// Fixed seed keeps grain still across video frames; noise never covers the lyric glyphs.
+private val lyricsImageGrainTile: Bitmap by lazy {
+    val random = kotlin.random.Random(0x1A71C)
+    val pixels = IntArray(64 * 64) {
+        val shade = random.nextInt(256)
+        android.graphics.Color.rgb(shade, shade, shade)
+    }
+    Bitmap.createBitmap(pixels, 64, 64, Bitmap.Config.ARGB_8888)
+}
+
+private fun drawLyricsImageGrain(canvas: Canvas, width: Float, height: Float) {
+    val shader = android.graphics.BitmapShader(lyricsImageGrainTile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+    shader.setLocalMatrix(Matrix().apply { setScale(width / 540f, width / 540f) })
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.shader = shader
+        alpha = 20
+    }
+    val radius = width * 56f / 1080f
+    canvas.drawRoundRect(RectF(0f, 0f, width, height), radius, radius, paint)
 }
 
 private fun createCenterCropRoundedBitmap(
@@ -1403,6 +1757,18 @@ private fun fetchTrackBitmap(urlStr: String?): Bitmap? {
         }
         conn.inputStream.use { BitmapFactory.decodeStream(it) }
     }.getOrNull()
+}
+
+/** Converts a Compose [Shape] outline into a canvas [Path] for clipping the exported icon badge. */
+private fun Shape.toPath(sizePx: Int, density: Density): Path {
+    val bounds = Size(sizePx.toFloat(), sizePx.toFloat())
+    val path = Path()
+    when (val outline = createOutline(bounds, LayoutDirection.Ltr, density)) {
+        is Outline.Generic -> path.addPath(outline.path)
+        is Outline.Rounded -> path.addRoundRect(outline.roundRect)
+        is Outline.Rectangle -> path.addRect(outline.rect)
+    }
+    return path
 }
 
 private fun createRoundedBitmap(src: Bitmap, targetSize: Int, cornerRadius: Float): Bitmap {

@@ -359,12 +359,24 @@ assert.equal(
   }),
   "takeover_play"
 );
+// A foreign device that merely owns a paused/dead session must NOT stop audio playing here.
+// Only a foreign owner that is actually producing audio may make this device yield.
 assert.equal(
   decideRemotePlaybackAction({
     myDeviceId: "dev-pc",
     isLocallyPlaying: true,
     prevSnapshot: baseSnap,
     nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 3, state: { ...baseSnap.state, playing: false } },
+    lastPushedRevision: 3,
+  }),
+  "none"
+);
+assert.equal(
+  decideRemotePlaybackAction({
+    myDeviceId: "dev-pc",
+    isLocallyPlaying: true,
+    prevSnapshot: baseSnap,
+    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 3, state: { ...baseSnap.state, playing: true } },
     lastPushedRevision: 3,
   }),
   "pause_yield"
@@ -374,6 +386,16 @@ assert.equal(decideRemotePlaybackAction({
   nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 2 }, lastPushedRevision: 3,
 }), "none", "Stale events must not interrupt newer ownership");
 
+const restore = load("../src/lib/account-sync.ts", "pausedAccountPlayback");
+const recent = { ...track, id: "recent" };
+const restored = restore({ ...baseSnap, state: { ...baseSnap.state, playing: false, queue: [recent] } }, recent);
+assert.deepEqual(Array.from(restored.queue, t => t.id), [track.id, recent.id]);
+assert.equal(restored.positionMs, baseSnap.state.positionMs);
+assert.equal(restore({ ...baseSnap, state: null }, recent).queue[0], recent);
+assert.equal(restore({ ...baseSnap, state: null }, recent).positionMs, 0);
+assert.equal(restore({ ...baseSnap, state: null }), null);
+const desktopConfig = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+assert.equal(desktopConfig.app.windows.find(w => w.label === "main")?.dragDropEnabled, false, "Windows WebView must allow HTML drag-and-drop for queue reordering");
 const reorderQueueWithIndex = load("../src/lib/queue-reorder.ts", "reorderQueueWithIndex");
 assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 1, 1, 3)), JSON.stringify({ items: ["a", "c", "d", "b"], activeIndex: 3 }));
 assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 2, 0, 3)), JSON.stringify({ items: ["b", "c", "d", "a"], activeIndex: 1 }));

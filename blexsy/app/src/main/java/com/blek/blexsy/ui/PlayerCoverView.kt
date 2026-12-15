@@ -7,6 +7,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +24,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.drop
+import kotlin.math.absoluteValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -35,7 +48,9 @@ import com.blek.blexsy.model.Track
 @Composable
 internal fun PlayerCoverView(
     track: Track,
-    onCoverClick: () -> Unit,
+    queue: List<Track>,
+    pager: PagerState,
+    onPlayAtIndex: (Int) -> Unit,
     onMoreClick: () -> Unit,
     onArtistClick: (() -> Unit)?,
     sharedScope: SharedTransitionScope,
@@ -51,34 +66,51 @@ internal fun PlayerCoverView(
             bottomPadding = 8.dp
         )
 
-        val displayCover = track.image
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
-            // Short square: never wider than the panel and never taller than 80% of the free
-            // height, so the cover stops dominating its column on tall screens.
-            val coverSize = minOf(maxWidth * 0.9f, maxHeight * 0.8f)
-            with(sharedScope) {
-                Box(
-                    modifier = Modifier
-                        .sharedElement(
-                            sharedContentState = rememberSharedContentState(key = "player_cover_art_${track.id}"),
-                            animatedVisibilityScope = animatedVisibilityScope
+            val coverSize = minOf(maxWidth * 0.78f, maxHeight * 0.78f)
+            val currentIndex = queue.indexOfFirst { it.id == track.id }
+            val covers = if (currentIndex >= 0) queue else listOf(track)
+            // Recenter on actual playback changes, including next/previous and remote updates.
+            key(track.id, covers.map { it.id }) {
+                val initialPage = currentIndex.coerceAtLeast(0)
+                LaunchedEffect(pager) {
+                    snapshotFlow { pager.settledPage }.drop(1).collect { page ->
+                        if (page != initialPage) onPlayAtIndex(page)
+                    }
+                }
+                HorizontalPager(
+                    state = pager,
+                    pageSize = PageSize.Fixed(coverSize),
+                    contentPadding = PaddingValues(horizontal = (maxWidth - coverSize) / 2),
+                    pageSpacing = 10.dp,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().height(coverSize)
+                ) { page ->
+                    val distance = ((pager.currentPage - page) + pager.currentPageOffsetFraction)
+                        .absoluteValue.coerceIn(0f, 1f)
+                    Box(
+                        modifier = Modifier
+                            .size(coverSize)
+                            .graphicsLayer {
+                                scaleX = 1f - distance * 0.08f
+                                scaleY = scaleX
+                                alpha = 1f - distance * 0.28f
+                            }
+                            .clip(RoundedCornerShape(12.dp))
+                            .semantics { contentDescription = covers[page].displayTitle }
+                    ) {
+                        CoverImage(
+                            url = covers[page].image,
+                            size = 0,
+                            shapeRadius = 12,
+                            modifier = Modifier.fillMaxSize()
                         )
-                        .size(coverSize)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onCoverClick)
-                ) {
-                    // The video (when present) is the panel backdrop, so the square stays artwork.
-                    CoverImage(
-                        url = displayCover,
-                        size = 0,
-                        shapeRadius = 12,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    }
                 }
             }
         }
@@ -86,7 +118,7 @@ internal fun PlayerCoverView(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 12.dp, bottom = 4.dp),
+                .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             with(sharedScope) {
@@ -132,7 +164,7 @@ internal fun PlayerCoverView(
                         Icon(
                             imageVector = if (isFavorite) IcCheckCircleFilled else IcPlusCircleOutline,
                             contentDescription = stringResource(if (isFavorite) R.string.player_remove_favorite else R.string.player_save_favorite),
-                            tint = if (isFavorite) BlexsyColors.Primary else BlexsyColors.TextMuted,
+                            tint = if (isFavorite) BlexsyColors.Primary else BlexsyColors.TextPrimary,
                             modifier = Modifier.size(24.dp)
                         )
                     }

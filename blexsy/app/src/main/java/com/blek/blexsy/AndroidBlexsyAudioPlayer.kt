@@ -204,7 +204,7 @@ class AndroidBlexsyAudioPlayer(
     private val isFetchingRadio = AtomicBoolean(false)
     private val seenRadioTrackIds = LinkedHashSet<String>()
 
-    val currentRadioSeed: Track? get() = if (_queueSource.value == QueueSource.RADIO) radioSeed else null
+    override val currentRadioSeed: Track? get() = if (_queueSource.value == QueueSource.RADIO) radioSeed else null
 
     private val _isRadioLoading = MutableStateFlow(false)
     val isRadioLoading: StateFlow<Boolean> = _isRadioLoading.asStateFlow()
@@ -386,7 +386,11 @@ class AndroidBlexsyAudioPlayer(
             BlexsyAccountManager.sseEvents.collect { event ->
                 val snap = event.player
                 val deviceId = BlexsyAccountManager.session.value?.deviceId
+                // Only yield to a device that is really producing audio. A device that merely
+                // still owns a paused/dead session must not stop this one — that is what made
+                // playback pause on its own after a stale or paused owner.
                 if (deviceId != null && !snap?.deviceId.isNullOrBlank() && snap.deviceId != deviceId &&
+                    snap.state?.playing == true &&
                     snap.revision >= (BlexsyAccountManager.remotePlayer.value?.revision ?: 0L)) {
                     if (BlexsyAccountManager.isCheckingPlaybackOwnership) exoPlayer.pause() else pause()
                 }
@@ -606,11 +610,48 @@ class AndroidBlexsyAudioPlayer(
         }
     }
 
+    override fun restorePaused(track: Track, queue: List<Track>, positionMs: Long) {
+        if (exoPlayer.mediaItemCount != 0 || radioSessionId != 0L || _isPlaying.value || _isBuffering.value) return
+        if (!appContext.getSharedPreferences("blexsy_prefs", Context.MODE_PRIVATE).getBoolean("pref_save_last_state", true)) return
+        _currentTrack.value = track
+        _queue.value = QueuePolicy.normalizeQueue(track, queue)
+        _durationMs.value = track.durationMs ?: 0L
+        _positionMs.value = positionMs
+        _queueSource.value = QueueSource.CONTEXT
+        radioSeed = null
+        contextTitleVal = null
+        _contextTitle.value = null
+        savePlaybackState(track, _queue.value, positionMs, QueueSource.CONTEXT, null, null)
+    }
+
     override fun play(track: Track, newQueue: List<Track>) {
         play(track, newQueue, null)
     }
 
     override fun play(track: Track, newQueue: List<Track>, contextTitle: String?) {
+        play(track, newQueue, contextTitle, 0L)
+    }
+
+    override fun play(track: Track, newQueue: List<Track>, contextTitle: String?, startPositionMs: Long) {
+        playbackStartJob?.cancel()
+        playbackStartJob = scope.launch {
+            try {
+                if (!BlexsyAccountManager.sendSelectionIfRemote(track, newQueue)) {
+                    playSelectedHere(track, newQueue, contextTitle, startPositionMs)
+                }
+            } catch (err: Exception) {
+                currentCoroutineContext().ensureActive()
+                android.widget.Toast.makeText(appContext, err.message ?: "Gagal memutar lagu", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun playSelectedHere(
+        track: Track,
+        newQueue: List<Track>,
+        contextTitle: String?,
+        startPositionMs: Long = 0L
+    ) {
         val playableQueue = newQueue.filter { it.isPlayable }
         val targetTrack = if (track.isPlayable) track else playableQueue.firstOrNull() ?: return
         val effectiveQueue = if (playableQueue.isNotEmpty()) playableQueue else listOf(targetTrack)
@@ -625,7 +666,7 @@ class AndroidBlexsyAudioPlayer(
         // from radio to a context queue (or to a different context) must replace
         // the upcoming queue while keeping the current playback position.
         val force = sameTrack && (!alreadyContext || !sameQueue)
-        val startPosition = if (force) exoPlayer.currentPosition else 0L
+        val startPosition = if (force) exoPlayer.currentPosition else startPositionMs.coerceAtLeast(0L)
         playInternal(
             track = targetTrack,
             newQueue = normalized,
@@ -697,6 +738,24 @@ class AndroidBlexsyAudioPlayer(
         }
         startOwnedAudio()
         maybeAutoFillRadio()
+    }
+
+    override fun setVolume(volume: Float) {
+        exoPlayer.volume = volume.coerceIn(0f, 1f)
+    }
+
+    override fun replaceUpcoming(tracks: List<Track>) {
+        val current = _currentTrack.value ?: return
+        val next = listOf(current) + tracks.filterNot { it.id == current.id }
+        _queue.value = next
+        val currentIndex = exoPlayer.currentMediaItemIndex
+        if (exoPlayer.mediaItemCount > currentIndex + 1) {
+            exoPlayer.removeMediaItems(currentIndex + 1, exoPlayer.mediaItemCount)
+        }
+        if (tracks.isNotEmpty()) {
+            exoPlayer.addMediaItems(tracks.map(::toMediaItem))
+        }
+        savePlaybackState(current, next, exoPlayer.currentPosition, _queueSource.value, radioSeed)
     }
 
     override fun seekTo(positionMs: Long) {
@@ -1087,6 +1146,12 @@ class AndroidBlexsyAudioPlayer(
             isFetchingRadio.set(false)
             if (sessionId != radioSessionId) maybeAutoFillRadio()
         }
+    }
+
+    override fun adoptRadio(seed: Track) {
+        _queueSource.value = QueueSource.RADIO
+        radioSeed = seed
+        maybeAutoFillRadio()
     }
 
     override fun startRadio(seed: Track) {

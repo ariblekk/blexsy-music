@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.key
+import kotlin.math.absoluteValue
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.fadeIn
@@ -108,6 +112,12 @@ fun FullPlayerModal(
     val dur by player.durationMs.collectAsState()
     val repeatMode by player.repeatMode.collectAsState()
     val queue by player.queue.collectAsState()
+    val coverIndex = queue.indexOfFirst { it.id == track.id }
+    val covers = if (coverIndex >= 0) queue else listOf(track)
+    // Artwork and backdrop read one pager; only settled artwork changes playback.
+    val coverPager = key(track.id, covers.map { it.id }) {
+        rememberPagerState(initialPage = coverIndex.coerceAtLeast(0)) { covers.size }
+    }
     val queueSource by player.queueSource.collectAsState()
     val radioSeedTrack = if (player is com.blek.blexsy.AndroidBlexsyAudioPlayer) player.currentRadioSeed else null
     val isRadioLoading by (if (player is com.blek.blexsy.AndroidBlexsyAudioPlayer) player.isRadioLoading.collectAsState() else remember { mutableStateOf(false) }).let { it }
@@ -443,22 +453,34 @@ fun FullPlayerModal(
                     .fillMaxSize()
                     .background(BlexsyColors.Background)
             )
-            val backdropUrl = track.highResImage ?: track.image
-            if (!backdropUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = backdropUrl,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            // Overscale so the blurred edges never show as a vignette.
-                            scaleX = 1.15f
-                            scaleY = 1.15f
-                            alpha = 0.5f
-                        }
-                        .blur(radius = 48.dp)
-                )
+            // Retain outgoing pager on track changes; next/previous and remote updates fade too.
+            Crossfade(
+                targetState = covers to coverPager,
+                animationSpec = tween(650),
+                label = "player_backdrop_fade"
+            ) { (backdropTracks, pager) ->
+                Box(Modifier.fillMaxSize()) {
+                    for (page in (pager.currentPage - 1)..(pager.currentPage + 1)) {
+                        val backdropTrack = backdropTracks.getOrNull(page) ?: continue
+                        val distance = ((pager.currentPage - page) + pager.currentPageOffsetFraction)
+                            .absoluteValue.coerceIn(0f, 1f)
+                        if (distance >= 1f) continue
+                        AsyncImage(
+                            model = backdropTrack.highResImage ?: backdropTrack.image,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    // Background stays still while foreground artwork slides.
+                                    scaleX = 1.15f
+                                    scaleY = 1.15f
+                                    alpha = 0.5f * (1f - distance)
+                                }
+                                .blur(radius = 48.dp + 22.dp * distance)
+                        )
+                    }
+                }
             }
 
             // 2. Grain: same noise as the navbar / mini player, so the blurred artwork never
@@ -509,7 +531,9 @@ fun FullPlayerModal(
                                     ) { _ ->
                                         PlayerCoverView(
                                             track = track,
-                                            onCoverClick = { showQueue = !showQueue },
+                                            queue = queue,
+                                            pager = coverPager,
+                                            onPlayAtIndex = player::playAtIndex,
                                             onMoreClick = openMore,
                                             onArtistClick = artistClick,
                                             sharedScope = this@SharedTransitionLayout,
@@ -627,7 +651,6 @@ fun FullPlayerModal(
                             .fillMaxSize()
                             .statusBarsPadding()
                             .navigationBarsPadding()
-                            .padding(horizontal = 20.dp)
                             .padding(bottom = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
@@ -648,58 +671,75 @@ fun FullPlayerModal(
                                     },
                                     label = "player_content_morph"
                                 ) { panel ->
+                                    // The padded Box wrappers below open their own BoxScope, so the
+                                    // AnimatedContentScope must be captured before the `when`.
+                                    val animatedScope = this
                                     when (panel) {
-                                        FullPlayerView.LYRICS -> PlayerLyricsView(
-                                            track = track,
-                                            player = player,
-                                            lyrics = lyricsResult,
-                                            isLoading = isLoadingLyrics,
-                                            positionMs = pos,
-                                            isPlaying = isPlaying,
-                                            showTranslation = showTranslation,
-                                            translatedLyrics = translatedLyrics,
-                                            isTranslating = isTranslating,
-                                            isKeepAwake = isKeepAwake,
-                                            controlsVisible = areControlsVisible,
-                                            onShowControls = showControlsWithTimeout,
-                                            onHideControls = { areControlsVisible = false },
-                                            onToggleKeepAwake = { setKeepAwake(!isKeepAwake) },
-                                            onToggleTranslation = { setTranslation(!showTranslation) },
-                                            onCoverClick = { showLyrics = false },
-                                            onMoreClick = openMore,
-                                            onArtistClick = artistClick,
-                                            dominantColor = dominantColor,
-                                            contentScrollConnection = contentScrollConnection,
-                                            sharedScope = this@SharedTransitionLayout,
-                                            animatedVisibilityScope = this,
-                                            onShareLine = { lineIdx -> shareLyricsLineIndex = lineIdx }
-                                        )
+                                        FullPlayerView.LYRICS -> Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(horizontal = 20.dp)
+                                        ) {
+                                            PlayerLyricsView(
+                                                track = track,
+                                                player = player,
+                                                lyrics = lyricsResult,
+                                                isLoading = isLoadingLyrics,
+                                                positionMs = pos,
+                                                isPlaying = isPlaying,
+                                                showTranslation = showTranslation,
+                                                translatedLyrics = translatedLyrics,
+                                                isTranslating = isTranslating,
+                                                isKeepAwake = isKeepAwake,
+                                                controlsVisible = areControlsVisible,
+                                                onShowControls = showControlsWithTimeout,
+                                                onHideControls = { areControlsVisible = false },
+                                                onToggleKeepAwake = { setKeepAwake(!isKeepAwake) },
+                                                onToggleTranslation = { setTranslation(!showTranslation) },
+                                                onCoverClick = { showLyrics = false },
+                                                onMoreClick = openMore,
+                                                onArtistClick = artistClick,
+                                                dominantColor = dominantColor,
+                                                contentScrollConnection = contentScrollConnection,
+                                                sharedScope = this@SharedTransitionLayout,
+                                                animatedVisibilityScope = animatedScope,
+                                                onShareLine = { lineIdx -> shareLyricsLineIndex = lineIdx }
+                                            )
+                                        }
 
-                                        FullPlayerView.QUEUE -> PlayerQueueView(
-                                            player = player,
-                                            track = track,
-                                            queue = queue,
-                                            queueSource = queueSource,
-                                            radioSeedTrack = radioSeedTrack,
-                                            radioError = radioError,
-                                            isRadioLoading = isRadioLoading,
-                                            dominantColor = dominantColor,
-                                            contentScrollConnection = contentScrollConnection,
-                                            onShowControls = { areControlsVisible = true },
-                                            onCoverClick = { showQueue = false },
-                                            onMoreClick = openMore,
-                                            onArtistClick = artistClick,
-                                            sharedScope = this@SharedTransitionLayout,
-                                            animatedVisibilityScope = this
-                                        )
+                                        FullPlayerView.QUEUE -> Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(horizontal = 20.dp)
+                                        ) {
+                                            PlayerQueueView(
+                                                player = player,
+                                                track = track,
+                                                queue = queue,
+                                                queueSource = queueSource,
+                                                radioSeedTrack = radioSeedTrack,
+                                                radioError = radioError,
+                                                isRadioLoading = isRadioLoading,
+                                                dominantColor = dominantColor,
+                                                contentScrollConnection = contentScrollConnection,
+                                                onShowControls = { areControlsVisible = true },
+                                                onCoverClick = { showQueue = false },
+                                                onMoreClick = openMore,
+                                                onArtistClick = artistClick,
+                                                sharedScope = this@SharedTransitionLayout,
+                                                animatedVisibilityScope = animatedScope
+                                            )
+                                        }
 
                                         FullPlayerView.COVER -> PlayerCoverView(
                                             track = track,
-                                            onCoverClick = { if (lyricsResult != null) showLyrics = true },
+                                            queue = queue,
+                                            pager = coverPager,
+                                            onPlayAtIndex = player::playAtIndex,
                                             onMoreClick = openMore,
                                             onArtistClick = artistClick,
                                             sharedScope = this@SharedTransitionLayout,
-                                            animatedVisibilityScope = this,
+                                            animatedVisibilityScope = animatedScope,
                                             isFavorite = isFavorite,
                                             onToggleFavorite = if (library != null) ({
                                                 if (!isFavorite) {
@@ -714,25 +754,31 @@ fun FullPlayerModal(
                             }
                         }
 
-                        PlayerControls(
-                            player = player,
-                            positionMs = pos,
-                            durationMs = dur,
-                            isPlaying = isPlaying,
-                            isBuffering = isBuffering,
-                            repeatMode = repeatMode,
-                            isOverlayMode = showLyrics || showQueue,
-                            controlsVisible = areControlsVisible,
-                            isScrubbing = isScrubberDragging,
-                            onScrubbingChange = { isScrubberDragging = it },
-                            onInteraction = { lastInteractionTime = android.os.SystemClock.elapsedRealtime() },
-                            onShowControls = showControlsWithTimeout,
-                            onOpenSleepTimer = { showSleepTimerDialog = true },
-                            showLyrics = showLyrics,
-                            showQueue = showQueue,
-                            onShowLyricsChange = { showLyrics = it },
-                            onShowQueueChange = { showQueue = it }
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp)
+                        ) {
+                            PlayerControls(
+                                player = player,
+                                positionMs = pos,
+                                durationMs = dur,
+                                isPlaying = isPlaying,
+                                isBuffering = isBuffering,
+                                repeatMode = repeatMode,
+                                isOverlayMode = showLyrics || showQueue,
+                                controlsVisible = areControlsVisible,
+                                isScrubbing = isScrubberDragging,
+                                onScrubbingChange = { isScrubberDragging = it },
+                                onInteraction = { lastInteractionTime = android.os.SystemClock.elapsedRealtime() },
+                                onShowControls = showControlsWithTimeout,
+                                onOpenSleepTimer = { showSleepTimerDialog = true },
+                                showLyrics = showLyrics,
+                                showQueue = showQueue,
+                                onShowLyricsChange = { showLyrics = it },
+                                onShowQueueChange = { showQueue = it }
+                            )
+                        }
                     }
                 }
             }
@@ -895,6 +941,7 @@ fun FullPlayerModal(
                 translatedLines = translatedLyrics,
                 dominantColor = dominantColor,
                 api = api,
+                onBeforePreview = { player.pause() },
                 onDismiss = { shareLyricsLineIndex = null }
             )
         }

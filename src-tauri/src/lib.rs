@@ -317,7 +317,7 @@ async fn get_lyrics(
     state: tauri::State<'_, AppState>,
     track: Track,
 ) -> Result<LyricsResult, String> {
-    Ok(state.lyrics.fetch_lyrics(&track).await)
+    state.lyrics.fetch_lyrics(&track).await
 }
 
 #[tauri::command]
@@ -1770,6 +1770,7 @@ async fn account_push_player(
     volume: Option<f64>,
     shuffle: Option<bool>,
     repeat: Option<String>,
+    radio_seed: Option<Track>,
 ) -> Result<AccountPlayerSnapshot, String> {
     let Some(sess) = current_session_snapshot(&state) else {
         return Err("Belum masuk ke akun.".into());
@@ -1787,9 +1788,34 @@ async fn account_push_player(
             volume.unwrap_or(1.0),
             shuffle.unwrap_or(false),
             repeat.as_deref().unwrap_or("off"),
+            radio_seed.as_ref(),
         )
         .await;
     handle_account_result(&state, res)
+}
+
+#[tauri::command]
+async fn account_remote_edit(
+    state: tauri::State<'_, AppState>,
+    revision: i64,
+    device_id: String,
+    queue: Option<Vec<Track>>,
+    radio_seed: Option<Track>,
+) -> Result<AccountPlayerSnapshot, String> {
+    let sess = current_session_snapshot(&state).ok_or("Belum masuk ke akun.")?;
+    state.account.remote_edit(&sess.token, revision, &device_id, queue.as_deref(), radio_seed.as_ref()).await
+}
+
+#[tauri::command]
+async fn account_set_playing(state: tauri::State<'_, AppState>, revision: i64, device_id: String, playing: bool) -> Result<AccountPlayerSnapshot, String> {
+    let sess = current_session_snapshot(&state).ok_or("Belum masuk ke akun.")?;
+    state.account.set_playing(&sess.token, revision, &device_id, playing).await
+}
+
+#[tauri::command]
+async fn account_select_track(state: tauri::State<'_, AppState>, revision: i64, device_id: String, track: Track, queue: Vec<Track>) -> Result<AccountPlayerSnapshot, String> {
+    let sess = current_session_snapshot(&state).ok_or("Belum masuk ke akun.")?;
+    state.account.select_track(&sess.token, revision, &device_id, &track, &queue).await
 }
 
 #[tauri::command]
@@ -1841,6 +1867,11 @@ pub fn run() {
         }))
         .manage(app_state)
         .setup(move |app| {
+            let app_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_icon(app_icon.clone())?;
+            }
+
             // Start local Rust audio streaming proxy
             tauri::async_runtime::spawn(async move {
                 innertube_for_setup.start_audio_proxy().await;
@@ -1869,7 +1900,8 @@ pub fn run() {
                 ],
             )?;
 
-            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+            let tray_builder = TrayIconBuilder::with_id("main-tray")
+                .icon(app_icon)
                 .menu(&tray_menu)
                 .tooltip("Blexsy Music")
                 .show_menu_on_left_click(false)
@@ -1911,9 +1943,6 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-            }
             let _ = tray_builder.build(app);
 
             Ok(())
@@ -2002,6 +2031,9 @@ pub fn run() {
             account_revoke_device,
             account_get_player,
             account_push_player,
+            account_select_track,
+            account_set_playing,
+            account_remote_edit,
             account_transfer_device,
         ])
         .run(tauri::generate_context!())

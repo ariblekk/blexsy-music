@@ -541,6 +541,12 @@ pub fn parse_player_snapshot(v: &Value) -> AccountPlayerSnapshot {
             _ => "off".to_string(),
         };
         Some(AccountPlayerState {
+            selection: st["selection"].as_bool().unwrap_or(false),
+            transport: st["transport"].as_bool().unwrap_or(false),
+            remote_queue: st["remote_queue"].as_bool().unwrap_or(false),
+            remote_radio: st["remote_radio"].as_bool().unwrap_or(false),
+            radio_enabled: st["radio_enabled"].as_bool().unwrap_or(false),
+            radio_seed: st.get("radio_seed").and_then(snapshot_to_track),
             track,
             youtube_id,
             position_ms,
@@ -1647,6 +1653,7 @@ impl AccountClient {
         volume: f64,
         shuffle: bool,
         repeat: &str,
+        radio_seed: Option<&Track>,
     ) -> Result<AccountPlayerSnapshot, String> {
         let Some(track_snap) = track_to_snapshot(track) else {
             return Err("Lagu tidak memiliki ID Spotify atau YouTube yang valid.".into());
@@ -1682,6 +1689,8 @@ impl AccountClient {
                         "volume": clamped_vol,
                         "shuffle": shuffle,
                         "repeat": clean_repeat,
+                        "radio_enabled": radio_seed.is_some(),
+                        "radio_seed": radio_seed.and_then(track_to_snapshot),
                     }
                 })),
             )
@@ -1697,6 +1706,36 @@ impl AccountClient {
         if !status.is_success() {
             return Err(Self::err_message(status, &val));
         }
+        Ok(parse_player_snapshot(&val))
+    }
+
+    pub async fn remote_edit(
+        &self,
+        token: &str,
+        revision: i64,
+        device: &str,
+        queue: Option<&[Track]>,
+        radio_seed: Option<&Track>,
+    ) -> Result<AccountPlayerSnapshot, String> {
+        let mut body = json!({ "revision": revision, "device_id": device });
+        if let Some(queue) = queue { body["queue"] = json!(queue.iter().filter_map(track_to_snapshot).collect::<Vec<_>>()); }
+        if let Some(seed) = radio_seed { body["radio_seed"] = track_to_snapshot(seed).ok_or("Lagu radio tidak valid")?; }
+        let (status, val) = self.request_json(Method::PUT, "/v1/me/player/remote", Some(token), Some(body)).await?;
+        if !status.is_success() { return Err(Self::err_message(status, &val)); }
+        Ok(parse_player_snapshot(&val))
+    }
+
+    pub async fn set_playing(&self, token: &str, revision: i64, device: &str, playing: bool) -> Result<AccountPlayerSnapshot, String> {
+        let (status, val) = self.request_json(Method::PUT, "/v1/me/player/playing", Some(token), Some(json!({"revision":revision,"device_id":device,"playing":playing}))).await?;
+        if !status.is_success() { return Err(Self::err_message(status, &val)); }
+        Ok(parse_player_snapshot(&val))
+    }
+
+    pub async fn select_track(&self, token: &str, revision: i64, device: &str, track: &Track, queue: &[Track]) -> Result<AccountPlayerSnapshot, String> {
+        let song = track_to_snapshot(track).ok_or("Lagu tidak valid")?;
+        let queue: Vec<_> = queue.iter().filter_map(track_to_snapshot).take(100).collect();
+        let (status, val) = self.request_json(Method::PUT, "/v1/me/player/selection", Some(token), Some(json!({"revision":revision,"device_id":device,"track":song,"queue":queue}))).await?;
+        if !status.is_success() { return Err(Self::err_message(status, &val)); }
         Ok(parse_player_snapshot(&val))
     }
 

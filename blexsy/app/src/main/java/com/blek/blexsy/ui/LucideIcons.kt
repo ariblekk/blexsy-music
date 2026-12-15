@@ -1045,6 +1045,21 @@ val IcRadio: ImageVector by lazy {
     }.build()
 }
 
+val IcShuffle: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "IcShuffle", defaultWidth = 24.dp, defaultHeight = 24.dp,
+        viewportWidth = 24f, viewportHeight = 24f
+    ).apply {
+        addPath(
+            pathData = addPathNodes("m18 14 4 4-4 4 M18 2l4 4-4 4 M2 18h2.5c6 0 9-12 15-12H22 M2 6h2.5c2 0 3.7 1.4 5.3 3.4 M14.2 14.6c1.6 2 3.3 3.4 5.3 3.4H22"),
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        )
+    }.build()
+}
+
 val IcRepeat: ImageVector by lazy {
     ImageVector.Builder(
         name = "IcRepeat",
