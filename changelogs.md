@@ -6,6 +6,14 @@ Format berkas mengikuti prinsip [Keep a Changelog](https://keepachangelog.com/id
 
 ---
 
+## [1.0.9] - 2026-12-09
+
+### Fixed & Improved
+
+- **Radio dari Pencarian Desktop**: Memutar lagu dari hasil pencarian, termasuk lewat **Putar Sekarang**, kini membentuk antrean radio dari lagu pilihan, bukan memasukkan seluruh hasil pencarian. Memakai alur radio lokal/remote yang sama tanpa memindahkan perangkat aktif.
+
+---
+
 ## [1.0.8] - 2026-12-01
 
 ### Added

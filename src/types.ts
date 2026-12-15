@@ -12,6 +12,7 @@ export interface TrackContextMenu {
   y: number;
   track: Track;
   queueContext: Track[];
+  playAsRadio?: boolean;
 }
 
 export interface Track {

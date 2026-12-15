@@ -74,18 +74,26 @@ const search = SearchPage({ ...shared, searchQuery: "", searchSuggestions: ["Art
 assert(!nodes(search).some((node) => node.type === "input"), "SearchPage must not render a duplicate search input");
 find(search, (node) => node.props?.children === "Artist").props.onClick();
 assert.equal(action, "Artist");
+let radioSeed;
 const results = SearchPage({
   ...shared,
+  startSongRadio: (seed) => { radioSeed = seed; },
   searchQuery: "Song",
   searchSuggestions: [],
   browseCategories: [],
-  searchResults: { artists: [], tracks: [track], albums: [] },
+  searchResults: { artists: [], tracks: [track, { ...track, id: "other-song" }], albums: [] },
   isTrackLiked: () => false,
   onArtistClick: (t) => { action = `artist:${t.id}`; },
 });
-find(results, (node) => node.props?.className?.startsWith("track-tile ")).props.onClick();
-assert.equal(played[0], track);
-assert.equal(played[2], "Search: Song");
+played = undefined;
+const searchTile = find(results, (node) => node.props?.className?.startsWith("track-tile "));
+searchTile.props.onClick();
+assert.equal(radioSeed, track, "Search playback must seed song radio with selected track");
+assert.equal(played, undefined, "Search playback must not queue search results");
+searchTile.props.onContextMenu({ preventDefault() {}, clientX: 10, clientY: 20 });
+assert.equal(action.playAsRadio, true, "Search context menu must also play song radio");
+assert.equal(action.queueContext.length, 1);
+assert.equal(action.queueContext[0], track);
 find(results, (node) => node.props?.className === "track-artist-link").props.onClick({ stopPropagation() {} });
 assert.equal(action, "artist:song");
 

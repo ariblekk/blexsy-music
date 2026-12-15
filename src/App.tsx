@@ -2749,7 +2749,7 @@ export default function App() {
               isSearching={isSearching}
               browseCategories={browseCategories}
               currentTrack={currentTrack}
-              playTrack={playTrack}
+              startSongRadio={startSongRadio}
               pushRoute={pushRoute}
               setContextMenu={setContextMenu}
               isTrackLiked={isTrackLiked}
@@ -3143,7 +3143,8 @@ export default function App() {
           <button
             className="context-menu-item"
             onClick={() => {
-              playTrack(contextMenu.track, contextMenu.queueContext);
+              if (contextMenu.playAsRadio) startSongRadio(contextMenu.track);
+              else playTrack(contextMenu.track, contextMenu.queueContext);
               setContextMenu(null);
             }}
           >

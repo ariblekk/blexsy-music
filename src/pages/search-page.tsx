@@ -11,7 +11,7 @@ interface SearchPageProps {
   isSearching: boolean;
   browseCategories: BrowseCategory[];
   currentTrack: Track | null;
-  playTrack: (track: Track, contextList?: Track[], title?: string | null) => void;
+  startSongRadio: (track: Track) => void;
   pushRoute: (route: ScreenRoute) => void;
   setContextMenu: (menu: TrackContextMenu) => void;
   isTrackLiked: (id: string) => boolean;
@@ -19,7 +19,7 @@ interface SearchPageProps {
   onArtistClick?: (track: Track) => void;
 }
 
-export function SearchPage({ searchQuery, setSearchQuery, searchSuggestions, searchResults, isSearching, browseCategories, currentTrack, playTrack, pushRoute, setContextMenu, isTrackLiked, toggleFavoriteTrack, onArtistClick }: SearchPageProps) {
+export function SearchPage({ searchQuery, setSearchQuery, searchSuggestions, searchResults, isSearching, browseCategories, currentTrack, startSongRadio, pushRoute, setContextMenu, isTrackLiked, toggleFavoriteTrack, onArtistClick }: SearchPageProps) {
   return (
     <div>
       {/* Suggestion Chips */}
@@ -134,7 +134,7 @@ export function SearchPage({ searchQuery, setSearchQuery, searchSuggestions, sea
                     key={t.id}
                     className={`track-tile ${currentTrack?.id === t.id ? "active" : ""}`}
                     onClick={() =>
-                      playTrack(t, searchResults.tracks, `Search: ${searchQuery}`)
+                      startSongRadio(t)
                     }
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -142,7 +142,8 @@ export function SearchPage({ searchQuery, setSearchQuery, searchSuggestions, sea
                         x: e.clientX,
                         y: e.clientY,
                         track: t,
-                        queueContext: searchResults.tracks,
+                        queueContext: [t],
+                        playAsRadio: true,
                       });
                     }}
                   >
