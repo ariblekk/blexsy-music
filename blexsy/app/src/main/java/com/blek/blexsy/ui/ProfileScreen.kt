@@ -45,6 +45,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@Composable
+private fun AccountAvatarImage(
+    session: BlexsyAccountSession?,
+    fallbackName: String,
+    contentDescription: String?,
+    modifier: Modifier = Modifier
+) {
+    val avatarBytes by produceState<ByteArray?>(initialValue = null, session) {
+        value = if (BlexsyAccountRules.isPrivateAvatarUrl(session)) {
+            BlexsyAccountManager.fetchAvatarBytes()
+        } else {
+            null
+        }
+    }
+    AsyncImage(
+        model = avatarBytes ?: BlexsyAccountRules.resolveAvatarUrl(session, fallbackName),
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+    )
+}
+
 @OptIn(
     ExperimentalMaterial3Api::class,
     ExperimentalMaterial3ExpressiveApi::class
@@ -261,10 +283,10 @@ fun ProfileScreen(
                                     fontSize = 28.sp,
                                     fontWeight = FontWeight.Bold
                                 )
-                                AsyncImage(
-                                    model = BlexsyAccountRules.resolveAvatarUrl(blexsySession, userName),
+                                AccountAvatarImage(
+                                    session = blexsySession,
+                                    fallbackName = userName,
                                     contentDescription = stringResource(R.string.a11y_profile_avatar),
-                                    contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -320,25 +342,26 @@ fun ProfileScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        if (isLoading) {
-                            SkeletonBox(
-                                modifier = Modifier.weight(1f).height(44.dp),
-                                shape = CircleShape
-                            )
-                        } else {
-                            BlexsyButton(
-                                text = "Edit profil",
-                                onClick = { showEditProfileSheet = true },
-                                leadingIcon = IcPencilSimple,
-                                variant = ButtonVariant.Secondary,
-                                enabled = blexsySession != null,
-                                modifier = Modifier.weight(1f)
-                            )
+                    if (blexsySession != null) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (isLoading) {
+                                SkeletonBox(
+                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    shape = CircleShape
+                                )
+                            } else {
+                                BlexsyButton(
+                                    text = "Edit profil",
+                                    onClick = { showEditProfileSheet = true },
+                                    leadingIcon = IcPencilSimple,
+                                    variant = ButtonVariant.Secondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -490,22 +513,10 @@ fun ProfileScreen(
     }
 
     if (showLogoutConfirm) {
-        AlertDialog(
+        BlexsyAlertDialog(
             onDismissRequest = { showLogoutConfirm = false },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            title = {
-                Text(
-                    text = stringResource(R.string.profile_logout_title),
-                    style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                    color = BlexsyColors.TextPrimary
-                )
-            },
-            text = {
-                Text(
-                    text = stringResource(R.string.profile_logout_desc),
-                    style = BlexsyTypography.Body.copy(color = BlexsyColors.TextSecondary)
-                )
-            },
+            title = stringResource(R.string.profile_logout_title),
+            message = stringResource(R.string.profile_logout_desc),
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -867,10 +878,10 @@ fun EditProfileBottomSheet(
                         .background(BlexsyColors.SurfaceContainerHigh),
                     contentAlignment = Alignment.Center
                 ) {
-                    AsyncImage(
-                        model = BlexsyAccountRules.resolveAvatarUrl(active, active.displayName),
+                    AccountAvatarImage(
+                        session = active,
+                        fallbackName = active.displayName,
                         contentDescription = "Avatar akun",
-                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -1072,11 +1083,14 @@ fun ChangePasswordBottomSheet(
                     color = BlexsyColors.TextSecondary
                 )
             }
-            if (!errorMessage.isNullOrBlank()) {
-                Text(
-                    text = errorMessage!!,
-                    style = BlexsyTypography.Caption,
-                    color = BlexsyColors.Danger
+            errorMessage?.let { message ->
+                BlexsyAlertDialog(
+                    onDismissRequest = { errorMessage = null },
+                    title = "Password belum diubah",
+                    message = message,
+                    confirmButton = {
+                        TextButton(onClick = { errorMessage = null }) { Text("Mengerti") }
+                    }
                 )
             }
             BlexsyButton(
@@ -1160,11 +1174,14 @@ fun DeleteAccountBottomSheet(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             )
-            if (!errorMessage.isNullOrBlank()) {
-                Text(
-                    text = errorMessage!!,
-                    style = BlexsyTypography.Caption,
-                    color = BlexsyColors.Danger
+            errorMessage?.let { message ->
+                BlexsyAlertDialog(
+                    onDismissRequest = { errorMessage = null },
+                    title = "Akun belum dihapus",
+                    message = message,
+                    confirmButton = {
+                        TextButton(onClick = { errorMessage = null }) { Text("Mengerti") }
+                    }
                 )
             }
             BlexsyButton(

@@ -327,35 +327,9 @@ export interface AccountDevice {
   online: boolean;
 }
 
-export interface AccountPlayerState {
-  selection?: boolean;
-  transport?: boolean;
-  remote_queue?: boolean;
-  remote_radio?: boolean;
-  radio_enabled?: boolean;
-  radio_seed?: Track | null;
-  track: Track;
-  youtubeId: string;
-  positionMs: number;
-  playing: boolean;
-  queue: Track[];
-  volume?: number;
-  shuffle?: boolean;
-  repeat?: "off" | "track" | "context" | string;
-}
-
-export interface AccountPlayerSnapshot {
-  deviceId?: string | null;
-  revision: number;
-  state?: AccountPlayerState | null;
-  updatedAt: number;
-  serverTime: number;
-  conflict: boolean;
-}
-
 export interface AccountSseEvent {
   event: string;
-  player?: AccountPlayerSnapshot | null;
+  playerRevision?: number | null;
 }
 
 export interface AppUpdateInfo {

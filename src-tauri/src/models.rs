@@ -490,57 +490,9 @@ pub struct AccountDevice {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct AccountPlayerState {
-    #[serde(default)]
-    pub selection: bool,
-    #[serde(default)]
-    pub transport: bool,
-    #[serde(default)]
-    pub remote_queue: bool,
-    #[serde(default)]
-    pub remote_radio: bool,
-    #[serde(default)]
-    pub radio_enabled: bool,
-    #[serde(default)]
-    pub radio_seed: Option<Track>,
-    pub track: Track,
-    pub youtube_id: String,
-    pub position_ms: i64,
-    pub playing: bool,
-    pub queue: Vec<Track>,
-    #[serde(default = "default_player_volume")]
-    pub volume: f64,
-    #[serde(default)]
-    pub shuffle: bool,
-    #[serde(default = "default_repeat_off")]
-    pub repeat: String,
-}
-
-fn default_player_volume() -> f64 {
-    1.0
-}
-
-fn default_repeat_off() -> String {
-    "off".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountPlayerSnapshot {
-    pub device_id: Option<String>,
-    pub revision: i64,
-    pub state: Option<AccountPlayerState>,
-    pub updated_at: i64,
-    pub server_time: i64,
-    #[serde(default)]
-    pub conflict: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 pub struct AccountSseEvent {
     pub event: String,
-    pub player: Option<AccountPlayerSnapshot>,
+    pub player_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

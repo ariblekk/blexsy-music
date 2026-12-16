@@ -1,30 +1,22 @@
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import {
-  BarChart3,
   Camera,
   Check,
   Cloud,
-  Disc3,
   Heart,
   KeyRound,
-  Laptop,
   Library,
   ListMusic,
   LogOut,
   Pencil,
-  RefreshCw,
-  Send,
-  ShieldAlert,
   Trash2,
   X,
 } from "lucide-react";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
-  formatRelativeUnixTime,
   resolveAccountAvatarUrl,
 } from "@/lib/account-sync";
 import type {
-  AccountDevice,
-  AccountPlayerSnapshot,
   AccountSessionView,
   AccountStats,
   LibrarySnapshot,
@@ -49,9 +41,6 @@ interface ProfilePageProps {
   accountSession?: AccountSessionView | null;
   accountStats?: AccountStats | null;
   defaultDeviceName?: string;
-  accountDevices?: AccountDevice[];
-  accountPlayer?: AccountPlayerSnapshot | null;
-  isAccountSyncing?: boolean;
   onAccountLogin?: (username: string, password: string, deviceName: string) => Promise<void>;
   onAccountRegister?: (
     username: string,
@@ -60,19 +49,13 @@ interface ProfilePageProps {
     displayName?: string
   ) => Promise<void>;
   onAccountLogout?: () => Promise<void>;
-  onAccountSync?: () => Promise<void>;
-  onAccountRefreshDevices?: () => Promise<void>;
-  onAccountResumeHere?: () => Promise<void>;
-  onAccountTransferDevice?: (deviceId: string) => Promise<void>;
-  onAccountRenameDevice?: (deviceId: string, name: string) => Promise<void>;
-  onAccountRevokeDevice?: (deviceId: string) => Promise<void>;
   onAccountChangePassword?: (
     currentPassword: string,
     newPassword: string,
     revokeOtherSessions: boolean
   ) => Promise<void>;
   onAccountDeleteAccount?: (password: string) => Promise<void>;
-  onPlayTrack?: (track: Track, contextList?: Track[], title?: string | null) => void;
+  customAvatarUrl?: string | null;
 }
 
 export function ProfilePage({
@@ -88,20 +71,12 @@ export function ProfilePage({
   accountSession = null,
   accountStats = null,
   defaultDeviceName = "Blexsy Desktop",
-  accountDevices = [],
-  accountPlayer = null,
-  isAccountSyncing = false,
   onAccountLogin,
   onAccountRegister,
   onAccountLogout,
-  onAccountSync,
-  onAccountRefreshDevices,
-  onAccountTransferDevice,
-  onAccountRenameDevice,
-  onAccountRevokeDevice,
   onAccountChangePassword,
   onAccountDeleteAccount,
-  onPlayTrack,
+  customAvatarUrl = null,
 }: ProfilePageProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [draftName, setDraftName] = useState(profileName);
@@ -112,20 +87,18 @@ export function ProfilePage({
   const [username, setUsername] = useState("");
   const [registerDisplayName, setRegisterDisplayName] = useState("");
   const [password, setPassword] = useState("");
-  const [deviceName, setDeviceName] = useState(defaultDeviceName);
+  const deviceName = defaultDeviceName;
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
 
-  // Device rename inline state
-  const [renamingDeviceId, setRenamingDeviceId] = useState<string | null>(null);
-  const [renamingDeviceDraft, setRenamingDeviceDraft] = useState("");
-
   // Account security section state
-  const [showSecurity, setShowSecurity] = useState(false);
   const [curPwd, setCurPwd] = useState("");
   const [newPwd, setNewPwd] = useState("");
   const [revokeOthers, setRevokeOthers] = useState(true);
+  const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [deletePwd, setDeletePwd] = useState("");
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [securityMsg, setSecurityMsg] = useState<string | null>(null);
   const [isSubmittingSec, setIsSubmittingSec] = useState(false);
 
@@ -136,9 +109,11 @@ export function ProfilePage({
         avatarSeed: isEditing ? draftSeed.trim() || null : accountSession.avatarSeed,
       }
     : null;
-  const avatarUrl = previewSession
-    ? resolveAccountAvatarUrl(previewSession, activeName)
-    : buildNotionistsAvatarUrl(activeName);
+  const avatarUrl =
+    customAvatarUrl ??
+    (previewSession
+      ? resolveAccountAvatarUrl(previewSession, activeName)
+      : buildNotionistsAvatarUrl(activeName));
   const bannerImage = currentTrack?.image || library.recent[0]?.image || library.favorites[0]?.image || null;
   const localPlays = Object.values(library.counts).reduce((a, b) => a + b, 0);
   const totalPlays = Math.max(localPlays, accountStats?.totalPlays ?? 0);
@@ -250,21 +225,21 @@ export function ProfilePage({
 
   const handleDeleteAccountSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!onAccountDeleteAccount || !deletePwd) return;
-    setIsSubmittingSec(true);
-    setSecurityMsg(null);
+    if (!accountSession || !onAccountDeleteAccount || !deletePwd || isDeleting) return;
+    setIsDeleting(true);
+    setDeleteError(null);
     try {
       await onAccountDeleteAccount(deletePwd);
       setDeletePwd("");
+      setShowDeleteDialog(false);
     } catch (err) {
-      setSecurityMsg(String(err));
+      setDeleteError(String(err));
     } finally {
-      setIsSubmittingSec(false);
+      setIsDeleting(false);
     }
   };
 
   const stats = [
-    { label: "Diputar", val: totalPlays, icon: Disc3, tone: "gold" },
     { label: "Disukai", val: library.favorites.length, icon: Heart, tone: "blue" },
     { label: "Playlist", val: library.playlists.length, icon: ListMusic, tone: "purple" },
   ] as const;
@@ -282,7 +257,7 @@ export function ProfilePage({
           <div className="profile-card-banner-tint" />
         </div>
 
-        {/* Overlapping Avatar + Plan Pill & Edit Icon */}
+        {/* Overlapping avatar and edit action */}
         <div className="profile-card-overlap">
           <div className="profile-card-avatar-wrap">
             <img
@@ -294,10 +269,6 @@ export function ProfilePage({
           </div>
 
           <div className="profile-card-overlap-right">
-            <div className="profile-card-plan-pill" title="Paket aktif: Ultra Pro Max">
-              <img src="/desktop-icon.png" alt="" className="profile-card-plan-icon" />
-              <span>Ultra Pro Max</span>
-            </div>
             <button
               type="button"
               className="profile-card-edit-icon-btn"
@@ -307,6 +278,17 @@ export function ProfilePage({
             >
               <Pencil size={15} />
             </button>
+            {accountSession && onAccountLogout && (
+              <button
+                type="button"
+                className="profile-account-btn danger"
+                onClick={() => onAccountLogout()}
+                aria-label="Keluar Akun"
+              >
+                <LogOut size={15} />
+                <span>Keluar</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -335,7 +317,7 @@ export function ProfilePage({
           )}
         </div>
 
-        {/* 3-Column Stats Pill */}
+        {/* Collection counts */}
         <div className="profile-card-stats" aria-label="Statistik mendengarkan">
           {stats.map(({ label, val, icon: Icon, tone }) => (
             <div key={label} className="profile-card-stat">
@@ -348,329 +330,96 @@ export function ProfilePage({
           ))}
         </div>
 
-        {/* Spotifree-rs Cloud Account Section */}
-        {showAccountSection && (
-          <section className="profile-account-panel" aria-label="Akun Cloud Blexsy">
-            {accountSession ? (
-              <>
-                <div className="profile-account-head">
-                  <div className="profile-account-head-left">
-                    <div className="profile-account-title">
-                      <Cloud size={16} />
-                      <span>Sinkronisasi Akun Aktif (Real-Time)</span>
-                    </div>
-                    <div className="profile-account-meta">
-                      @{accountSession.username} • {accountSession.deviceName}
-                    </div>
-                  </div>
-                  <div className="profile-account-actions">
-                    <button
-                      type="button"
-                      className="profile-account-btn"
-                      onClick={() => onAccountSync?.()}
-                      disabled={isAccountSyncing}
-                      aria-label="Sinkronkan Akun"
-                    >
-                      <RefreshCw size={14} className={isAccountSyncing ? "spin-icon" : ""} />
-                      <span>{isAccountSyncing ? "Menyinkronkan..." : "Sinkronkan"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="profile-account-btn danger"
-                      onClick={() => onAccountLogout?.()}
-                      aria-label="Keluar Akun"
-                    >
-                      <LogOut size={14} />
-                      <span>Keluar</span>
-                    </button>
-                  </div>
-                </div>
+        <div className="profile-listening-cards" aria-label="Ringkasan mendengarkan">
+          <section className="profile-listening-card" aria-label="Total putaran">
+            <span className="profile-listening-period">Sepanjang waktu</span>
+            <span className="profile-card-stat-label">Total putaran</span>
+            <strong className="profile-listening-value">{totalPlays.toLocaleString("id-ID")}</strong>
+          </section>
+          <section className="profile-listening-card" aria-label="Artis teratas">
+            <span className="profile-card-stat-label">Artis teratas</span>
+            <strong className="profile-listening-artist">{accountStats?.topArtists[0]?.name || "Belum ada artis"}</strong>
+            {accountStats?.topArtists[0] && (
+              <span className="profile-card-stat-label">{accountStats.topArtists[0].playCount.toLocaleString("id-ID")} putaran</span>
+            )}
+          </section>
+        </div>
 
-                {/* Global Cross-Device Listening Stats */}
-                {accountStats && (accountStats.topTracks.length > 0 || accountStats.topArtists.length > 0) && (
-                  <div className="profile-global-stats">
-                    <div className="profile-devices-head">
-                      <span className="profile-stats-heading">
-                        <BarChart3 size={13} />
-                        <span>Statistik Global ({accountStats.totalPlays} putaran)</span>
-                      </span>
+        {accountSession ? (
+          <div className="profile-security-block">
+            {onAccountChangePassword && (
+              <details className="profile-security-collapse">
+                <summary className="profile-security-toggle">
+                  <KeyRound size={14} />
+                  <span>Keamanan Akun</span>
+                </summary>
+                <div className="profile-security-body">
+                  {securityMsg && <div className="profile-auth-error" role="status">{securityMsg}</div>}
+                  <form className="profile-security-form" onSubmit={handleChangePwdSubmit}>
+                    <div className="profile-stats-col-title">Ganti Password</div>
+                    <div className="profile-auth-grid">
+                      <label className="profile-auth-field">
+                        <span>Password Saat Ini</span>
+                        <input
+                          type="password"
+                          value={curPwd}
+                          autoComplete="current-password"
+                          maxLength={128}
+                          onChange={(e) => setCurPwd(e.target.value)}
+                          required
+                        />
+                      </label>
+                      <label className="profile-auth-field">
+                        <span>Password Baru (min. 12 karakter)</span>
+                        <input
+                          type="password"
+                          value={newPwd}
+                          autoComplete="new-password"
+                          onChange={(e) => setNewPwd(e.target.value)}
+                          minLength={12}
+                          maxLength={128}
+                          required
+                        />
+                      </label>
                     </div>
-                    <div className="profile-global-stats-grid">
-                      {accountStats.topTracks.length > 0 && (
-                        <div className="profile-stats-col">
-                          <div className="profile-stats-col-title">Lagu Teratas</div>
-                          {accountStats.topTracks.slice(0, 5).map((item, i) => (
-                            <button
-                              key={`${item.track.id}-${i}`}
-                              type="button"
-                              className="profile-stat-row-item"
-                              onClick={() =>
-                                onPlayTrack?.(
-                                  item.track,
-                                  accountStats.topTracks.map((x) => x.track),
-                                  "Lagu Teratas Global"
-                                )
-                              }
-                            >
-                              <span className="profile-stat-rank">{i + 1}</span>
-                              <span className="profile-stat-text">
-                                <strong>{item.track.title}</strong>
-                                <small>{item.track.artist}</small>
-                              </span>
-                              <span className="profile-stat-count">{item.playCount}x</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {accountStats.topArtists.length > 0 && (
-                        <div className="profile-stats-col">
-                          <div className="profile-stats-col-title">Artis Teratas</div>
-                          {accountStats.topArtists.slice(0, 5).map((art, i) => (
-                            <div key={`${art.name}-${i}`} className="profile-stat-row-item static">
-                              <span className="profile-stat-rank">{i + 1}</span>
-                              <span className="profile-stat-text">
-                                <strong>{art.name}</strong>
-                              </span>
-                              <span className="profile-stat-count">{art.playCount}x</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Devices List with Rename & Revoke */}
-                <div className="profile-devices-block">
-                  <div className="profile-devices-head">
-                    <span>Perangkat Terhubung ({accountDevices.length})</span>
-                    {onAccountRefreshDevices && (
+                    <label className="profile-security-check">
+                      <input
+                        type="checkbox"
+                        checked={revokeOthers}
+                        onChange={(e) => setRevokeOthers(e.target.checked)}
+                      />
+                      <span>Keluar dari semua perangkat lain</span>
+                    </label>
+                    <div>
                       <button
-                        type="button"
-                        className="profile-devices-refresh"
-                        onClick={() => onAccountRefreshDevices()}
-                        aria-label="Muat ulang perangkat"
+                        type="submit"
+                        className="profile-account-btn primary"
+                        disabled={isSubmittingSec}
                       >
-                        <RefreshCw size={12} />
-                        <span>Muat ulang</span>
+                        Simpan Password Baru
                       </button>
-                    )}
-                  </div>
-                  {accountDevices.length === 0 ? (
-                    <div className="profile-devices-empty">Belum ada perangkat lain terdeteksi.</div>
-                  ) : (
-                    <div className="profile-devices-list">
-                      {accountDevices.map((dev) => {
-                        const isSelf = dev.id === accountSession.deviceId;
-                        const isActivePlayer = dev.id === accountPlayer?.deviceId;
-                        const isRenamingThis = renamingDeviceId === dev.id;
-                        return (
-                          <div key={dev.id} className="profile-device-item">
-                            <div className="profile-device-left">
-                              <span
-                                className={`profile-device-dot ${dev.online ? "online" : ""}`}
-                                aria-hidden="true"
-                              />
-                              <Laptop size={15} className="profile-device-icon" />
-                              <div className="profile-device-text">
-                                {isRenamingThis ? (
-                                  <div className="profile-device-rename-row">
-                                    <input
-                                      type="text"
-                                      value={renamingDeviceDraft}
-                                      maxLength={80}
-                                      className="profile-seed-input"
-                                      onChange={(e) => setRenamingDeviceDraft(e.target.value)}
-                                      onKeyDown={async (e) => {
-                                        if (e.key === "Enter" && renamingDeviceDraft.trim()) {
-                                          await onAccountRenameDevice?.(dev.id, renamingDeviceDraft.trim());
-                                          setRenamingDeviceId(null);
-                                        }
-                                        if (e.key === "Escape") setRenamingDeviceId(null);
-                                      }}
-                                      autoFocus
-                                    />
-                                    <button
-                                      type="button"
-                                      className="profile-account-btn primary"
-                                      onClick={async () => {
-                                        if (!renamingDeviceDraft.trim()) return;
-                                        await onAccountRenameDevice?.(dev.id, renamingDeviceDraft.trim());
-                                        setRenamingDeviceId(null);
-                                      }}
-                                      aria-label="Simpan nama perangkat"
-                                    >
-                                      <Check size={12} />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="profile-account-btn"
-                                      onClick={() => setRenamingDeviceId(null)}
-                                      aria-label="Batal ubah nama"
-                                    >
-                                      <X size={12} />
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <div className="profile-device-name">
-                                    {dev.name}
-                                    {isSelf && <span className="profile-device-badge">Perangkat ini</span>}
-                                    {isActivePlayer && (
-                                      <span className="profile-device-badge active">Aktif</span>
-                                    )}
-                                  </div>
-                                )}
-                                <div className="profile-device-sub">
-                                  {dev.online ? "Online" : `Terakhir aktif ${formatRelativeUnixTime(dev.lastSeen)}`}
-                                </div>
-                              </div>
-                            </div>
-                            <div className="profile-device-actions">
-                              {!isSelf && onAccountTransferDevice && (
-                                <button
-                                  type="button"
-                                  className="profile-account-btn subtle"
-                                  onClick={() => onAccountTransferDevice(dev.id)}
-                                  aria-label={`Kirim pemutaran ke ${dev.name}`}
-                                >
-                                  <Send size={13} />
-                                  <span>Alihkan</span>
-                                </button>
-                              )}
-                              {onAccountRenameDevice && !isRenamingThis && (
-                                <button
-                                  type="button"
-                                  className="profile-account-btn subtle"
-                                  onClick={() => {
-                                    setRenamingDeviceId(dev.id);
-                                    setRenamingDeviceDraft(dev.name);
-                                  }}
-                                  title="Ubah nama perangkat"
-                                  aria-label={`Ubah nama ${dev.name}`}
-                                >
-                                  <Pencil size={12} />
-                                </button>
-                              )}
-                              {onAccountRevokeDevice && (
-                                <button
-                                  type="button"
-                                  className="profile-account-btn danger"
-                                  onClick={() => onAccountRevokeDevice(dev.id)}
-                                  title={isSelf ? "Cabut sesi perangkat ini" : `Keluarkan ${dev.name}`}
-                                  aria-label={`Keluarkan ${dev.name}`}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
                     </div>
-                  )}
+                  </form>
                 </div>
-
-                {/* Account Security: Change Password & Delete Account */}
-                {(onAccountChangePassword || onAccountDeleteAccount) && (
-                  <div className="profile-security-block">
-                    <button
-                      type="button"
-                      className="profile-security-toggle"
-                      onClick={() => {
-                        setShowSecurity((v) => !v);
-                        setSecurityMsg(null);
-                      }}
-                    >
-                      <KeyRound size={14} />
-                      <span>{showSecurity ? "Tutup Keamanan Akun" : "Keamanan Akun (Ganti Password / Hapus Akun)"}</span>
-                    </button>
-
-                    {showSecurity && (
-                      <div className="profile-security-body">
-                        {securityMsg && (
-                          <div className="profile-auth-error" role="status">
-                            {securityMsg}
-                          </div>
-                        )}
-                        {onAccountChangePassword && (
-                          <form className="profile-security-form" onSubmit={handleChangePwdSubmit}>
-                            <div className="profile-stats-col-title">Ganti Password</div>
-                            <div className="profile-auth-grid">
-                              <label className="profile-auth-field">
-                                <span>Password Saat Ini</span>
-                                <input
-                                  type="password"
-                                  value={curPwd}
-                                  onChange={(e) => setCurPwd(e.target.value)}
-                                  required
-                                />
-                              </label>
-                              <label className="profile-auth-field">
-                                <span>Password Baru (min. 12 karakter)</span>
-                                <input
-                                  type="password"
-                                  value={newPwd}
-                                  onChange={(e) => setNewPwd(e.target.value)}
-                                  minLength={12}
-                                  maxLength={128}
-                                  required
-                                />
-                              </label>
-                            </div>
-                            <label className="profile-security-check">
-                              <input
-                                type="checkbox"
-                                checked={revokeOthers}
-                                onChange={(e) => setRevokeOthers(e.target.checked)}
-                              />
-                              <span>Keluar dari semua perangkat lain</span>
-                            </label>
-                            <div>
-                              <button
-                                type="submit"
-                                className="profile-account-btn primary"
-                                disabled={isSubmittingSec}
-                              >
-                                Simpan Password Baru
-                              </button>
-                            </div>
-                          </form>
-                        )}
-
-                        {onAccountDeleteAccount && (
-                          <form className="profile-security-form danger" onSubmit={handleDeleteAccountSubmit}>
-                            <div className="profile-stats-col-title danger">
-                              <ShieldAlert size={13} />
-                              <span>Hapus Akun Permanen</span>
-                            </div>
-                            <div className="profile-account-meta">
-                              Semua playlist, lagu disukai, riwayat, avatar, dan sesi perangkat akan dihapus permanen.
-                            </div>
-                            <div className="profile-delete-row">
-                              <input
-                                type="password"
-                                className="profile-seed-input"
-                                placeholder="Konfirmasi password saat ini"
-                                value={deletePwd}
-                                onChange={(e) => setDeletePwd(e.target.value)}
-                                required
-                              />
-                              <button
-                                type="submit"
-                                className="profile-account-btn danger"
-                                disabled={isSubmittingSec || !deletePwd}
-                              >
-                                Hapus Akun
-                              </button>
-                            </div>
-                          </form>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            ) : (
+              </details>
+            )}
+            {onAccountDeleteAccount && (
+              <button
+                type="button"
+                className="profile-account-btn danger"
+                onClick={() => {
+                  setDeletePwd("");
+                  setDeleteError(null);
+                  setShowDeleteDialog(true);
+                }}
+              >
+                <Trash2 size={14} />
+                <span>Hapus Akun</span>
+              </button>
+            )}
+          </div>
+        ) : showAccountSection && (
+          <section className="profile-account-panel" aria-label="Akun Cloud Blexsy">
               <>
                 <div className="profile-account-head">
                   <div className="profile-account-head-left">
@@ -679,7 +428,7 @@ export function ProfilePage({
                       <span>Akun Blexsy (Sinkronisasi Library, Statistik &amp; Perangkat)</span>
                     </div>
                     <div className="profile-account-meta">
-                      Masuk atau buat akun lokal di server Blexsy untuk menyinkronkan lagu disukai, album, playlist, statistik global, dan kendali real-time antar perangkat.
+                      Masuk atau buat akun lokal di server Blexsy untuk menyinkronkan lagu disukai, album, playlist, dan riwayat.
                     </div>
                   </div>
                   <div className="profile-auth-tabs" role="tablist" aria-label="Mode autentikasi">
@@ -749,17 +498,6 @@ export function ProfilePage({
                         required
                       />
                     </label>
-                    <label className="profile-auth-field">
-                      <span>Nama Perangkat</span>
-                      <input
-                        type="text"
-                        value={deviceName}
-                        onChange={(e) => setDeviceName(e.target.value)}
-                        placeholder={defaultDeviceName}
-                        maxLength={80}
-                        required
-                      />
-                    </label>
                   </div>
 
                   {authError && (
@@ -783,10 +521,54 @@ export function ProfilePage({
                   </div>
                 </form>
               </>
-            )}
           </section>
         )}
       </section>
+
+      {accountSession && onAccountDeleteAccount && (
+        <Dialog open={showDeleteDialog} onOpenChange={(open) => {
+          if (isDeleting) return;
+          setShowDeleteDialog(open);
+          if (!open) {
+            setDeletePwd("");
+            setDeleteError(null);
+          }
+        }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Hapus Akun Permanen</DialogTitle>
+            </DialogHeader>
+            <form className="profile-edit-dialog-body" onSubmit={handleDeleteAccountSubmit}>
+              <DialogDescription>
+                Semua playlist, lagu disukai, riwayat, avatar, dan sesi perangkat akan dihapus permanen. Tindakan ini tidak dapat dibatalkan. Masukkan password saat ini untuk melanjutkan.
+              </DialogDescription>
+              <label className="profile-auth-field">
+                <span>Password Saat Ini</span>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={deletePwd}
+                  onChange={(e) => setDeletePwd(e.target.value)}
+                  maxLength={128}
+                  disabled={isDeleting}
+                  required
+                />
+              </label>
+              {deleteError && <div className="profile-auth-error" role="alert">{deleteError}</div>}
+              <div className="profile-edit-dialog-footer">
+                <button type="button" className="profile-account-btn" disabled={isDeleting} onClick={() => {
+                  setShowDeleteDialog(false);
+                  setDeletePwd("");
+                  setDeleteError(null);
+                }}>Batal</button>
+                <button type="submit" className="profile-account-btn danger" disabled={isDeleting || !deletePwd}>
+                  {isDeleting ? "Menghapus..." : "Hapus Akun Permanen"}
+                </button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
 
       {isEditing && (
         <div

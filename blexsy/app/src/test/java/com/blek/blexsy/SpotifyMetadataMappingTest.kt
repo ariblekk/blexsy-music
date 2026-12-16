@@ -38,7 +38,7 @@ class SpotifyMetadataMappingTest {
              "firstArtist":{"items":[{"uri":"spotify:artist:a1","profile":{"name":"Rick"}}]},
              "otherArtists":{"items":[{"profile":{"name":"Guest"}}]},
              "albumOfTrack":{"name":"Album","uri":"spotify:album:al1",
-               "coverArt":{"sources":[{"url":"small","width":64},{"url":"big","width":640}]}}}}
+               "coverArt":{"sources":[{"url":"small","width":64},{"url":"https://example.com/big.jpg","width":640}]}}}}
             """
         ).trackUnion!!.toDetail()!!
 
@@ -47,7 +47,7 @@ class SpotifyMetadataMappingTest {
         assertEquals(listOf("Rick", "Guest"), dto.track.artists)
         assertEquals(213573L, dto.track.durationMs)
         assertEquals("Album", dto.track.album)
-        assertEquals("big", dto.track.image)
+        assertEquals("https://example.com/big.jpg", dto.track.image)
         assertEquals(listOf("a1"), dto.track.artistIds)
         assertEquals(false, dto.explicit)
     }
@@ -58,7 +58,7 @@ class SpotifyMetadataMappingTest {
             """
             {"albumUnion":{"name":"Alb","uri":"spotify:album:al1","type":"ALBUM","date":{"year":1987},
              "artists":{"items":[{"uri":"spotify:artist:a1","profile":{"name":"Rick"}}]},
-             "coverArt":{"sources":[{"url":"cover","width":300}]},
+             "coverArt":{"sources":[{"url":"https://example.com/cover.jpg","width":300}]},
              "tracksV2":{"totalCount":36,"items":[
                {"track":{"name":"T1","uri":"spotify:track:x1","trackNumber":1,
                 "duration":{"totalMilliseconds":1000},
@@ -68,12 +68,12 @@ class SpotifyMetadataMappingTest {
 
         assertEquals("al1", dto.id)
         assertEquals(1987, dto.releaseYear)
-        assertEquals("cover", dto.image)
+        assertEquals("https://example.com/cover.jpg", dto.image)
         assertEquals(36, dto.totalTracks)
         assertEquals(1, dto.tracks.size)
         assertEquals("x1", dto.tracks[0].id)
         assertEquals("Alb", dto.tracks[0].album)
-        assertEquals("cover", dto.tracks[0].image)
+        assertEquals("https://example.com/cover.jpg", dto.tracks[0].image)
         assertEquals(listOf("Rick"), dto.tracks[0].artists)
     }
 
@@ -83,7 +83,7 @@ class SpotifyMetadataMappingTest {
             """
             {"artistUnion":{"id":"a1","uri":"spotify:artist:a1",
              "profile":{"name":"Rick","biography":{"text":"bio"}},
-             "visuals":{"avatarImage":{"sources":[{"url":"avatar","width":640}]}},
+             "visuals":{"avatarImage":{"sources":[{"url":"https://example.com/avatar.jpg","width":640}]}},
              "stats":{"monthlyListeners":8563428,"followers":1634108},
              "discography":{
                "topTracks":{"items":[{"track":{"id":"tt","name":"Top","uri":"spotify:track:tt",
@@ -92,19 +92,19 @@ class SpotifyMetadataMappingTest {
                "albums":{"items":[{"releases":{"items":[{"name":"Alb","uri":"spotify:album:al",
                  "date":{"year":2024},"coverArt":{"sources":[{"url":"ac"}]}}]}}]}},
              "relatedContent":{"relatedArtists":{"items":[{"id":"r1","profile":{"name":"Rel"},
-               "uri":"spotify:artist:r1","visuals":{"avatarImage":{"sources":[{"url":"rv"}]}}}]}}}}
+               "uri":"spotify:artist:r1","visuals":{"avatarImage":{"sources":[{"url":"https://example.com/related.jpg"}]}}}]}}}}
             """
         )!!.artistUnion!!.toDetail()!!
 
         assertEquals("Rick", dto.name)
-        assertEquals("avatar", dto.image)
+        assertEquals("https://example.com/avatar.jpg", dto.image)
         assertEquals(8563428L, dto.monthlyListeners)
         assertEquals("bio", dto.biography)
         assertEquals("tt", dto.topTracks.single().id)
         assertEquals("al", dto.albums.single().id)
         assertEquals(2024, dto.albums.single().year)
         assertEquals("Rel", dto.relatedArtists.single().name)
-        assertEquals("rv", dto.relatedArtists.single().image)
+        assertEquals("https://example.com/related.jpg", dto.relatedArtists.single().image)
     }
 
     @Test
@@ -112,22 +112,22 @@ class SpotifyMetadataMappingTest {
         val dto = decode<RawWrapper<PlaylistV2Dto>>(
             """
             {"playlistV2":{"name":"PL","uri":"spotify:playlist:p1","description":"desc","followers":5,
-             "images":{"items":[{"sources":[{"url":"pl"}]}]},
+             "images":{"items":[{"sources":[{"url":"https://example.com/playlist.jpg"}]}]},
              "ownerV2":{"data":{"name":"Spotify"}},
              "content":{"totalCount":205,"items":[{"itemV2":{"data":{"name":"golfing",
                "uri":"spotify:track:g1","trackDuration":{"totalMilliseconds":180000},
                "artists":{"items":[{"profile":{"name":"X"}}]},
-               "albumOfTrack":{"name":"A","coverArt":{"sources":[{"url":"cov"}]}}}}}]}}}
+               "albumOfTrack":{"name":"A","coverArt":{"sources":[{"url":"https://example.com/track.jpg"}]}}}}}]}}}
             """
         ).playlistV2!!.toDetail()!!
 
         assertEquals("p1", dto.id)
         assertEquals("Spotify", dto.owner)
-        assertEquals("pl", dto.image)
+        assertEquals("https://example.com/playlist.jpg", dto.image)
         assertEquals(205, dto.totalTracks)
         assertEquals(180000L, dto.tracks.single().durationMs)
         assertEquals("A", dto.tracks.single().album)
-        assertEquals("cov", dto.tracks.single().image)
+        assertEquals("https://example.com/track.jpg", dto.tracks.single().image)
     }
 
     @Test

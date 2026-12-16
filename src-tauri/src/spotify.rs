@@ -1,7 +1,7 @@
 use crate::models::{
     AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, BrowseCategory, ChartFeed, CreditPerson,
-    CreditRole, ExternalLink, GenrePage, GenrePlaylistItem, GenreSection, PinnedPick, Playlist,
-    PlaylistDetail, SearchResultData, TopCity, Track, TrackCredits,
+    CreditRole, ExternalLink, GenrePage, GenrePlaylistItem, GenreSection, HomeSection,
+    PinnedPick, Playlist, PlaylistDetail, SearchResultData, TopCity, Track, TrackCredits,
 };
 use reqwest::Client;
 use serde_json::Value;
@@ -112,6 +112,88 @@ impl SpotifyClient {
             popular_artists,
             popular_albums,
         })
+    }
+
+    /// Backend-only radio: Spotify "recommended for track" payload (~5 tracks per seed).
+    /// Non-Spotify seeds (legacy YouTube IDs) are resolved through catalog search first.
+    pub async fn get_radio_recommendations(&self, seed: &Track) -> Vec<Track> {
+        let spotify_id = if is_spotify_catalog_id(&seed.id) {
+            seed.id.clone()
+        } else {
+            let query = format!("{} {}", seed.artist.trim(), seed.title.trim());
+            let query = query.trim();
+            if query.is_empty() {
+                return Vec::new();
+            }
+            let Ok(res) = self.search(query, 5, 0).await else {
+                return Vec::new();
+            };
+            match res.tracks.into_iter().find(|t| is_spotify_catalog_id(&t.id)) {
+                Some(t) => t.id,
+                None => return Vec::new(),
+            }
+        };
+
+        let url = format!("{BASE_URL}/v1/track/{spotify_id}/recommendations");
+        let Ok(resp) = self.http.get(&url).send().await else {
+            return Vec::new();
+        };
+        let Ok(root) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(items) = root
+            .pointer("/seoRecommendedTrack/items")
+            .and_then(|i| i.as_array())
+        {
+            for item in items {
+                if let Some(t) = parse_graphql_track(item) {
+                    if seen.insert(t.id.clone()) {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Backend-only home sections: curated catalog searches, all Spotify catalog IDs.
+    pub async fn get_dynamic_sections(&self) -> Vec<HomeSection> {
+        const QUERIES: &[(&str, &str)] = &[
+            ("Pop", "pop"),
+            ("Musik Indonesia", "musik indonesia"),
+            ("K-Pop", "k-pop"),
+            ("Hip-Hop", "hip hop"),
+            ("Rock", "rock hits"),
+            ("R&B", "r&b"),
+            ("Dance", "edm"),
+            ("Jazz", "jazz"),
+        ];
+        let futs = QUERIES.iter().map(|(label, q)| async move {
+            self.search(q, 12, 0)
+                .await
+                .ok()
+                .map(|res| (label.to_string(), res.tracks))
+        });
+        let results = futures_util::future::join_all(futs).await;
+        let mut seen = std::collections::HashSet::new();
+        results
+            .into_iter()
+            .flatten()
+            .filter_map(|(title, tracks)| {
+                let tracks: Vec<Track> = tracks
+                    .into_iter()
+                    .filter(|t| seen.insert(t.id.clone()))
+                    .take(12)
+                    .collect();
+                if tracks.is_empty() {
+                    None
+                } else {
+                    Some(HomeSection { title, tracks })
+                }
+            })
+            .collect()
     }
 
     pub async fn search(
@@ -787,6 +869,70 @@ impl SpotifyClient {
             sources,
         })
     }
+}
+
+/// Parses one `seoRecommendedTrack.items[]` entry (nested Spotify GraphQL shape)
+/// into a flat catalog Track.
+fn parse_graphql_track(v: &Value) -> Option<Track> {
+    let data = v.get("data")?;
+    if data.get("__typename").and_then(|t| t.as_str()) != Some("Track") {
+        return None;
+    }
+    let id = data.get("id").and_then(|s| s.as_str())?.to_string();
+    if !is_spotify_catalog_id(&id) {
+        return None;
+    }
+    let title = data
+        .get("name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let mut artist_names = Vec::new();
+    let mut artist_ids = Vec::new();
+    if let Some(items) = data.pointer("/artists/items").and_then(|a| a.as_array()) {
+        for a in items {
+            if let Some(name) = a.pointer("/profile/name").and_then(|n| n.as_str()) {
+                artist_names.push(name.to_string());
+            }
+            if let Some(aid) = a.get("id").and_then(|s| s.as_str()) {
+                artist_ids.push(aid.to_string());
+            }
+        }
+    }
+    let image = data
+        .pointer("/albumOfTrack/coverArt/sources")
+        .and_then(|s| s.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .rev()
+                .find_map(|s| s.get("url").and_then(|u| u.as_str()))
+        })
+        .map(normalize_spotify_image);
+    let duration_ms = data
+        .pointer("/duration/totalMilliseconds")
+        .and_then(|d| d.as_i64());
+    let is_playable = data
+        .pointer("/playability/playable")
+        .and_then(|p| p.as_bool())
+        .unwrap_or(true);
+    Some(Track {
+        id,
+        title,
+        artist: if artist_names.is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            artist_names.join(", ")
+        },
+        album: String::new(),
+        duration_ms,
+        image,
+        artist_ids,
+        is_playable,
+        ..Default::default()
+    })
 }
 
 fn parse_spotify_flat_track(v: &Value) -> Option<Track> {

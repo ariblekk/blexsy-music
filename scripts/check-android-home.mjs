@@ -1,10 +1,42 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 
 const read = (name) => readFileSync(new URL(`../blexsy/app/src/main/java/com/blek/blexsy/ui/${name}.kt`, import.meta.url), "utf8");
 const home = read("HomeScreen");
 const tab = read("ListenNowTab");
 const library = read("LibraryTab");
+const dialog = read("BlexsyDialog");
+const homeDialogs = read("HomeDialogs");
+for (const name of readdirSync(new URL("../blexsy/app/src/main/java/com/blek/blexsy/ui/", import.meta.url))) {
+  if (name.endsWith(".kt") && name !== "BlexsyDialog.kt") {
+    assert(!/\bAlertDialog\(/.test(read(name.slice(0, -3))), `${name} must use shared BlexsyDialog instead of direct AlertDialog`);
+  }
+}
+assert(read("PrivateVaultScreen").includes("titleColor = MaterialTheme.colorScheme.error"), "Vault lockout alert must retain error title color");
+assert(dialog.includes("color = titleColor"), "BlexsyDialog must forward alert title color");
+const alert = dialog.split("fun BlexsyAlertDialog(")[1];
+assert(alert.includes("message: String") && alert.includes("BlexsyDialog("), "Alerts use message props and share dialog styling without duplicating the shell");
+assert(alert.includes("dismissible: Boolean = true"), "Alerts must be cancellable by default");
+assert(alert.includes("onDismissRequest = { if (dismissible) onDismissRequest() }") && alert.includes("dismissOnBackPress = dismissible") && alert.includes("dismissOnClickOutside = dismissible"), "Mandatory alerts must block outside/back dismissal and guard the dismiss callback");
+assert(alert.includes("confirmButton = confirmButton") && alert.includes("dismissButton = dismissButton"), "Confirmation and cancellation must remain separate actions");
+for (const [name, count] of [["HomeScreen", 1], ["ProfileScreen", 3], ["SettingsScreen", 1], ["PlaylistDetailScreen", 1], ["BlexsyAccountSheets", 1], ["PrivateVaultScreen", 2]]) {
+  assert.equal((read(name).match(/BlexsyAlertDialog\(/g) || []).length, count, `${name} must use alerts for messages/confirmations only`);
+}
+const lockoutAlert = read("PrivateVaultScreen").split("if (showLockoutAlert) {")[1].split("val activeKey")[0];
+assert(lockoutAlert.includes("dismissible = false") && lockoutAlert.includes('Text("Tutup"'), "Vault data-loss warning requires button acknowledgement with an accessible exit");
+assert(dialog.includes("AlertDialog(") && dialog.includes("text = content"), "BlexsyDialog delegates accessible dialog behavior to Material3 and accepts custom content");
+for (const prop of ["onDismissRequest", "confirmButton", "dismissButton", "icon", "properties", "modifier"]) {
+  assert(dialog.includes(`${prop} = ${prop}`), `BlexsyDialog must forward ${prop}`);
+}
+assert(dialog.includes("MaterialTheme.colorScheme.surfaceContainerHigh") && dialog.includes("RoundedCornerShape(12.dp)"), "Shared dialog preserves existing theme and shape");
+assert.equal((homeDialogs.match(/BlexsyDialog\(/g) || []).length, 2, "Create and import playlist dialogs must share BlexsyDialog");
+assert(!/\bAlertDialog\(/.test(homeDialogs), "Home dialogs must not duplicate dialog shell styling");
+const updateDialog = read("SettingsScreen").split("fun AppUpdateAvailableDialog(")[1].split("private val PRESET_COLORS")[0];
+assert(updateDialog.includes("BlexsyDialog(") && !updateDialog.includes("AlertDialog("), "Update dialog must use shared BlexsyDialog");
+assert(updateDialog.includes("AppUpdateChecker.validateGithubReleaseUrl(raw)"), "Update links must remain validated");
+assert(updateDialog.includes("openSafeUrl(info.downloadUrl)") && updateDialog.includes("openSafeUrl(info.releaseUrl)"), "Update dialog must retain download and release actions");
+assert(updateDialog.includes("info.notes.take(400)") && updateDialog.includes('Text("Nanti"'), "Update dialog must retain notes and dismissal");
+assert(homeDialogs.includes("onDismissRequest = { if (!isImporting) onDismiss() }"), "Import must remain non-dismissible while running");
 
 assert(!/"liked"/.test(home + tab), "Liked songs must use the same ID in cards and live detail updates");
 assert(home.includes('add(Playlist(id = "liked-songs"'));
@@ -14,12 +46,12 @@ assert(tab.includes('val isLiked = playlist.id == "liked-songs"'));
 assert(!library.includes("isLoading"), "Local Library must not wait for the home feed");
 assert(!/madeForYouPlaylists|loadingAlbumId|onSeeAllLiked|onToggleFavorite|onTrackOptions|FeaturedCustomHero|FeaturedCardLayout|isPausedThis/.test(tab));
 const player = readFileSync(new URL("../blexsy/app/src/main/java/com/blek/blexsy/AndroidBlexsyAudioPlayer.kt", import.meta.url), "utf8");
-assert.equal((player.match(/exoPlayer\.play\(\)/g) || []).length, 1, "All audio starts must pass ownership validation");
-assert(/ensurePlaybackOwnership\(\)\.getOrThrow\(\)[\s\S]*?ensureActive\(\)[\s\S]*?exoPlayer\.play\(\)/.test(player));
+assert.equal((player.match(/exoPlayer\.play\(\)/g) || []).length, 1, "Audio starts must share the local start path");
+assert(!player.includes("ensurePlaybackOwnership"), "Local audio must not require an account request");
 assert(!home.includes("forceClaim"), "State updates must never take ownership implicitly");
 const controls = read("PlayerControls");
 const bottomControls = controls.slice(controls.indexOf("// Bottom row:"));
-assert(bottomControls.indexOf("IcMonitorSpeaker") < bottomControls.indexOf("IcSubtitles"), "Device button must precede right-side lyrics and queue");
+assert(!bottomControls.includes("IcMonitorSpeaker"), "Remote device button must be removed");
 assert(bottomControls.includes("Arrangement.SpaceBetween"));
 assert(!bottomControls.includes("FilledTonalIconToggleButton("), "Lyrics and queue share one frosted toggle group");
 assert(bottomControls.includes("GlassMediaToggle("));
@@ -28,8 +60,8 @@ assert(bottomControls.includes("if (checked) BlexsyColors.Primary"), "Active tog
 assert(!bottomControls.includes("Text(stringResource(R.string.player_"), "Lyrics and queue must be icon-only");
 assert(bottomControls.includes("contentDescription = stringResource(R.string.player_lyrics)"));
 assert(bottomControls.includes("contentDescription = stringResource(R.string.player_queue)"));
-assert(/\/\/ Full Player Modal[\s\S]*?LocalOpenDeviceConnect provides \{ showDeviceConnectSheet = true \}[\s\S]*?FullPlayerModal\(/.test(home));
-assert(home.indexOf("DeviceConnectBottomSheet(") > home.indexOf("FullPlayerModal("), "Device sheet must open above full player");
+assert(home.includes("FullPlayerModal("));
+assert(!/LocalOpenDeviceConnect|DeviceConnectBottomSheet/.test(home), "Full player must not expose remote device selection");
 const cover = read("PlayerCoverView");
 const fullPlayer = read("FullPlayerModal");
 assert(cover.includes("HorizontalPager("), "Artwork must show a swipeable carousel");
@@ -71,6 +103,13 @@ assert(!/profile-(?:card-stat-val|stat-count|stat-rank) mono/.test(desktopProfil
 assert(uiKit.includes("maxLines = 1,\n                            overflow = TextOverflow.Ellipsis"), "Tab labels truncate cleanly under large font scale");
 assert(profile.includes("MaterialShapes.Sunny.toShape()"), "Profile avatar must use native M3 Sunny shape");
 assert(profile.indexOf('text = "Edit profil"') > profile.indexOf("label = stringResource(R.string.profile_stat_crates)"), "Edit action belongs below profile counters");
+const editAction = profile.slice(profile.indexOf("if (blexsySession != null) {", profile.indexOf("// Collection counts only")), profile.indexOf("if (blexsySession == null && onOpenAuth != null) {", profile.indexOf("// Collection counts only")));
+assert(editAction.includes('text = "Edit profil"'), "Edit profile must render only inside the signed-in branch");
+const authSheet = read("BlexsyAccountSheets");
+assert(!authSheet.includes('Text("Nama Perangkat")') && !authSheet.includes("value = deviceName"), "Login and registration must not ask for a device name");
+assert(authSheet.includes("val deviceName = remember { BlexsyAccountManager.defaultDeviceName() }"));
+assert.equal((authSheet.match(/deviceName = deviceName/g) || []).length, 2, "Both auth paths must still send an automatic device name");
+assert(/keyboardType = KeyboardType.Password,\s*imeAction = ImeAction.Done/.test(authSheet));
 assert(!profile.includes('text = "Bagikan"') && !profile.includes('"Segera hadir"'), "Profile must not expose a placeholder share action");
 const profileHeader = profile.slice(profile.indexOf("// Social media style header"), profile.indexOf("if (blexsySession == null && onOpenAuth != null) {", profile.indexOf("// Social media style header")));
 assert.equal((profileHeader.match(/\.size\(88\.dp\)/g) || []).length, 2, "Profile avatar and loading placeholder must both be 88dp");

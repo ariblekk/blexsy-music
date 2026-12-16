@@ -550,10 +550,10 @@ fun PlaylistDetailScreen(
     }
 
     if (showDeleteConfirm && onDeletePlaylist != null) {
-        AlertDialog(
+        BlexsyAlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text(stringResource(R.string.playlist_delete_dialog_title), style = BlexsyTypography.SectionTitle) },
-            text = { Text(stringResource(R.string.playlist_delete_dialog_desc, title), style = BlexsyTypography.BodyMuted) },
+            title = stringResource(R.string.playlist_delete_dialog_title),
+            message = stringResource(R.string.playlist_delete_dialog_desc, title),
             confirmButton = {
                 FilledTonalButton(
                     onClick = {
@@ -574,17 +574,15 @@ fun PlaylistDetailScreen(
                 TextButton(onClick = { showDeleteConfirm = false }) {
                     Text(stringResource(R.string.playlist_delete_dialog_dismiss), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(12.dp)
+            }
         )
     }
 
     if (showEditDialog && onEditPlaylist != null) {
-        AlertDialog(
+        BlexsyDialog(
             onDismissRequest = { showEditDialog = false },
-            title = { Text("Edit Playlist", style = BlexsyTypography.SectionTitle) },
-            text = {
+            title = "Edit Playlist",
+            content = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = editName,
@@ -626,9 +624,7 @@ fun PlaylistDetailScreen(
                 TextButton(onClick = { showEditDialog = false }) {
                     Text("Batal", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = RoundedCornerShape(12.dp)
+            }
         )
     }
 }

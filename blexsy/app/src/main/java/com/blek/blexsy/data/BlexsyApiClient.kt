@@ -11,6 +11,9 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
@@ -269,33 +272,55 @@ class BlexsyApiClient(
     suspend fun album(id: String): AlbumDetail =
         SpotifyMetadata.getAlbum(id).toAlbumDetail()
 
-    /** YouTube home feed, narrowed to playable songs: album/artist/playlist cards would need a YouTube detail page. */
+    /**
+     * Backend catalog sections: curated searches against the Spotify catalog. Every track keeps
+     * its Spotify id, so lyrics and credits resolve through the backend too.
+     */
     suspend fun homeSections(refresh: Boolean = false): List<HomeSection> {
         val key = HOME_SECTIONS_KEY
         freshCache<List<HomeSection>>(key, TTL_HOME_SECTIONS_MS, refresh)?.let { return it }
-        val sections = runCatching { InnerTubeService.getHome() }
-            .getOrDefault(emptyList())
-            .filterNot { sec ->
-                val title = sec.title.lowercase()
-                title.contains("trending") || title.contains("tangga") || title.contains("chart")
-            }
-            .mapNotNull { section ->
-                val songs = section.items.mapNotNull { it.track }
-                if (songs.isEmpty()) {
-                    null
-                } else {
-                    section.copy(
-                        items = songs.map { track ->
-                            HomeSectionItem(
-                                type = "song",
-                                id = track.id,
-                                title = track.displayTitle,
-                                track = track
-                            )
-                        }
-                    )
+        val queries = listOf(
+            "Pop" to "pop",
+            "Musik Indonesia" to "musik indonesia",
+            "K-Pop" to "k-pop",
+            "Hip-Hop" to "hip hop",
+            "Rock" to "rock hits",
+            "R&B" to "r&b",
+            "Dance" to "edm",
+            "Jazz" to "jazz"
+        )
+        val results = coroutineScope {
+            queries.map { (label, q) ->
+                async {
+                    label to runCatching { SpotifyMetadata.search(q, limit = 12) }
+                        .getOrNull()?.tracks.orEmpty()
                 }
+            }.awaitAll()
+        }
+        val seen = mutableSetOf<String>()
+        val sections = results.mapNotNull { (label, tracks) ->
+            val songs = tracks.map { it.toTrack() }
+                .filter { seen.add(it.id) }
+                .take(12)
+            if (songs.isEmpty()) {
+                null
+            } else {
+                HomeSection(
+                    id = "home-$label",
+                    title = label,
+                    variant = "song",
+                    items = songs.map { track ->
+                        HomeSectionItem(
+                            type = "song",
+                            id = track.id,
+                            title = track.displayTitle,
+                            image = track.image,
+                            track = track
+                        )
+                    }
+                )
             }
+        }
         if (sections.isNotEmpty()) cache?.write(key, json.encodeToString(sections))
         return sections
     }
@@ -353,8 +378,16 @@ class BlexsyApiClient(
     }
 
     suspend fun lyrics(track: Track): LyricsResult {
-        if (!track.id.isSpotifyCatalogId()) return LyricsResult()
-        val response = client.get("https://blexsy.blek.my.id/v1/track/${track.id}/lyrics")
+        val response = if (track.id.isSpotifyCatalogId()) {
+            client.get("https://blexsy.blek.my.id/v1/track/${track.id}/lyrics")
+        } else {
+            client.get("https://blexsy.blek.my.id/v1/lyrics") {
+                parameter("title", track.displayTitle.trim())
+                parameter("artist", track.artist.trim())
+                track.album.trim().takeIf { it.isNotEmpty() }?.let { parameter("album", it) }
+                track.durationMs?.div(1000L)?.takeIf { it in 1L..86400L }?.let { parameter("duration_secs", it) }
+            }
+        }
         if (!response.status.isSuccess()) {
             throw ApiException("Gagal memuat lirik (HTTP ${response.status.value})", response.status.value)
         }

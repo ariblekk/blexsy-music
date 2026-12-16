@@ -8,7 +8,7 @@ const require = createRequire(import.meta.url);
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const app = read("../src/App.tsx");
 const css = read("../src/styles.css");
-for (const path of ["../src/App.tsx", "../src/pages/profile-page.tsx", "../index.html"]) {
+for (const path of ["../src/App.tsx", "../index.html"]) {
   const source = read(path);
   assert(source.includes('"/desktop-icon.png"') && !source.includes('"/icon.png"'), `${path} must use the new desktop brand icon`);
 }
@@ -189,7 +189,7 @@ assert(!/\.bottom-(bar|volume)-slider:hover\s*>\s*span:first-child\s*\{[^}]*heig
 assert(/\.right-dock-lyrics-preview\s*\{[^}]*overflow-anchor:\s*none;/s.test(css), "RightDock lyrics preview must disable scroll anchoring");
 assert(/\.right-dock-preview-lines\s*\{[^}]*height:\s*\d+px;[^}]*overflow:\s*hidden;/s.test(css), "RightDock lyrics preview lines must keep fixed height to prevent scroll jump");
 assert(/\.bottom-bar-slider\s+\[role="slider"\],\s*\.bottom-volume-slider\s+\[role="slider"\]\s*\{[^}]*opacity:\s*0/s.test(css), "Progress & volume sliders must hide thumb circle");
-assert(app.includes("const barTrack = isRemoteDeviceActive ? accountPlayer?.state?.track : currentTrack") && app.includes("{barTrack && (") && app.includes("{barTrack.title}") && app.includes("src={barTrack.image}"), "Bottom bar must show the remote owner's track even without a local track");
+assert(app.includes("const barTrack = currentTrack") && app.includes("{barTrack && (") && app.includes("{barTrack.title}") && app.includes("src={barTrack.image}"), "Bottom bar must show this device's local track");
 assert(app.includes("bottom-progress-slider"), "Bottom track progress must use draggable Slider");
 assert(app.includes('orientation="vertical"') && app.includes("bottom-volume-popover"), "Bottom volume must use vertical hover popover slider");
 assert(!css.includes(".bottom-bar-secondary"), "Bottom player bar must not hide controls via responsive shrink rules");
@@ -268,42 +268,5 @@ assert(/@media\s*\(max-width:\s*1120px\)\s*\{[^}]*\.library-sidebar\s*\{[^}]*wid
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
   }
-}
-{
-  const { DeviceConnectPopover } = load("../src/components/device-connect-popover.tsx", []);
-  let transferred = null;
-  let resumed = false;
-  const tree = DeviceConnectPopover({
-    anchor: "bottom",
-    session: { userId: "u1", username: "ari", name: "Ari", createdAt: 0, deviceId: "dev-pc", deviceName: "Blexsy PC", expiresAt: 0 },
-    devices: [
-      { id: "dev-pc", name: "Blexsy PC", lastSeen: 1000, online: true },
-      { id: "dev-phone", name: "Galaxy S24", lastSeen: 1000, online: true },
-    ],
-    player: {
-      deviceId: "dev-phone",
-      revision: 5,
-      updatedAt: 1000,
-      serverTime: 1005,
-      conflict: false,
-      state: { track: { id: "t1", title: "Song", artist: "Artist", album: "" }, youtubeId: "dQw4w9WgXcQ", positionMs: 0, playing: true, queue: [] },
-    },
-    isLocallyPlaying: false,
-    onRefresh() {},
-    onTransfer: (id) => { transferred = id; },
-    onResumeHere: () => { resumed = true; },
-    onOpenAccount() {},
-    onClose() {},
-  });
-  const all = nodes(tree);
-  assert(all.some((n) => n.props?.children === "Galaxy S24"), "Active remote device must appear as current device");
-  assert(!all.some((n) => n.props?.["aria-label"] === "Jeda perangkat aktif"), "Retired remote command buttons must be removed");
-  const resumeBtn = all.find((n) => n.props?.className === "btn-primary device-connect-resume-btn");
-  assert(resumeBtn, "Resume-here handoff button must appear when another device is playing");
-  resumeBtn.props.onClick();
-  assert.equal(resumed, true);
-  assert.equal(transferred, null);
-  assert(app.includes("DeviceConnectPopover") && app.includes("MonitorSpeaker"), "App must wire DeviceConnectPopover in navbar & player bar");
-  assert(!app.includes("account_send_player_command") && !app.includes("account_ack_player_command"), "Retired 410 player command invocations must be removed");
 }
 console.log("Full Lyrics, RightDock sticky tabs, and extracted player checks passed");

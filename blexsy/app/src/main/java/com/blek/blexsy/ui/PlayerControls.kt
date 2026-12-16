@@ -236,28 +236,13 @@ internal fun PlayerControls(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Bottom row: connect-to-device on the left, icon-only lyrics / queue toggles on the right.
+            // Bottom row: icon-only lyrics / queue toggles.
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val openDeviceConnect = LocalOpenDeviceConnect.current
-                if (openDeviceConnect != null) {
-                    IconButton(onClick = {
-                        haptic.click()
-                        openDeviceConnect()
-                    }) {
-                        Icon(
-                            imageVector = IcMonitorSpeaker,
-                            contentDescription = "Hubungkan ke perangkat",
-                            tint = BlexsyColors.TextSecondary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                } else {
-                    Spacer(modifier = Modifier.size(48.dp))
-                }
+                Spacer(modifier = Modifier.size(48.dp))
 
                 // Frosted pill groups both toggles; the active one fills with the accent colour.
                 Box(

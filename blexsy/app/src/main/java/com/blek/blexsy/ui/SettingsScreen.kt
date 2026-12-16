@@ -780,22 +780,10 @@ fun SettingsScreen(
     }
 
     if (showClearCacheDialog) {
-        AlertDialog(
+        BlexsyAlertDialog(
             onDismissRequest = { showClearCacheDialog = false },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            title = {
-                Text(
-                    text = stringResource(R.string.settings_flush_cache_dialog_title),
-                    style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                    color = BlexsyColors.TextPrimary
-                )
-            },
-            text = {
-                Text(
-                    text = stringResource(R.string.settings_flush_cache_dialog_desc, AudioCacheManager.formatBytes(cacheSizeBytes)),
-                    style = BlexsyTypography.Body.copy(color = BlexsyColors.TextSecondary)
-                )
-            },
+            title = stringResource(R.string.settings_flush_cache_dialog_title),
+            message = stringResource(R.string.settings_flush_cache_dialog_desc, AudioCacheManager.formatBytes(cacheSizeBytes)),
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -827,17 +815,10 @@ fun SettingsScreen(
     // Primary Color Selection Dialog
     if (showColorDialog) {
         val currentPrimary = BlexsyColors.Primary
-        AlertDialog(
+        BlexsyDialog(
             onDismissRequest = { showColorDialog = false },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            title = {
-                Text(
-                    text = stringResource(R.string.settings_accent_drip_dialog_title),
-                    style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                    color = BlexsyColors.TextPrimary
-                )
-            },
-            text = {
+            title = stringResource(R.string.settings_accent_drip_dialog_title),
+            content = {
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     PRESET_COLORS.chunked(4).forEach { row ->
                         Row(
@@ -1168,18 +1149,10 @@ private fun ChangelogDialog(
     val context = LocalContext.current
     val releases = remember(context) { ChangelogParser.loadFromAssets(context) }
 
-    AlertDialog(
+    BlexsyDialog(
         onDismissRequest = onDismiss,
-        containerColor = BlexsyColors.SurfaceContainerHigh,
-        shape = RoundedCornerShape(16.dp),
-        title = {
-            Text(
-                text = "Catatan Perubahan",
-                style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                color = BlexsyColors.TextPrimary
-            )
-        },
-        text = {
+        title = "Catatan Perubahan",
+        content = {
             if (releases.isEmpty()) {
                 Text(
                     text = "Catatan perubahan belum tersedia.",
@@ -1328,18 +1301,10 @@ fun AppUpdateAvailableDialog(
         }
     }
 
-    AlertDialog(
+    BlexsyDialog(
         onDismissRequest = onDismiss,
-        containerColor = BlexsyColors.SurfaceContainerHigh,
-        shape = RoundedCornerShape(16.dp),
-        title = {
-            Text(
-                text = "Update Blexsy v${info.latestVersion}",
-                style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                color = BlexsyColors.TextPrimary
-            )
-        },
-        text = {
+        title = "Update Blexsy v${info.latestVersion}",
+        content = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "Versi saat ini v${info.currentVersion}. Rilis baru tersedia di GitHub Releases.",

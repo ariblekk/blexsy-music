@@ -709,25 +709,15 @@ fun PrivateVaultScreen(
     }
 
     if (showLockoutAlert) {
-        AlertDialog(
+        BlexsyAlertDialog(
             onDismissRequest = {
                 showLockoutAlert = false
                 onBack()
             },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            title = {
-                Text(
-                    text = "Data Terhapus Permanen",
-                    style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.error
-                )
-            },
-            text = {
-                Text(
-                    text = "Anda telah salah memasukkan PIN sebanyak 5 kali. Demi keamanan privasi, seluruh dokumen dan data di dalam Vault telah dihapus secara permanen.",
-                    style = BlexsyTypography.Body.copy(color = BlexsyColors.TextSecondary)
-                )
-            },
+            title = "Data Terhapus Permanen",
+            message = "Anda telah salah memasukkan PIN sebanyak 5 kali. Demi keamanan privasi, seluruh dokumen dan data di dalam Vault telah dihapus secara permanen.",
+            titleColor = MaterialTheme.colorScheme.error,
+            dismissible = false,
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1064,17 +1054,10 @@ fun PrivateVaultScreen(
     }
 
     if (showCreateGroupDialog) {
-        AlertDialog(
+        BlexsyDialog(
             onDismissRequest = { showCreateGroupDialog = false },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            title = {
-                Text(
-                    text = "Kategori Baru",
-                    style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                    color = BlexsyColors.TextPrimary
-                )
-            },
-            text = {
+            title = "Kategori Baru",
+            content = {
                 OutlinedTextField(
                     value = newGroupName,
                     onValueChange = { newGroupName = it },
@@ -1112,22 +1095,10 @@ fun PrivateVaultScreen(
     }
 
     if (showDeleteConfirmDialog) {
-        AlertDialog(
+        BlexsyAlertDialog(
             onDismissRequest = { showDeleteConfirmDialog = false },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            title = {
-                Text(
-                    text = "Hapus ${selectedIds.size} Item?",
-                    style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                    color = BlexsyColors.TextPrimary
-                )
-            },
-            text = {
-                Text(
-                    text = "Dokumen yang dihapus dari Private Vault akan dihapus permanen dan tidak bisa dikembalikan.",
-                    style = BlexsyTypography.Body.copy(color = BlexsyColors.TextSecondary)
-                )
-            },
+            title = "Hapus ${selectedIds.size} Item?",
+            message = "Dokumen yang dihapus dari Private Vault akan dihapus permanen dan tidak bisa dikembalikan.",
             confirmButton = {
                 TextButton(
                     onClick = {

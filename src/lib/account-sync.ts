@@ -1,5 +1,4 @@
 import type {
-  AccountPlayerSnapshot,
   AccountSessionView,
   AccountSyncPayload,
   AlbumSummary,
@@ -32,6 +31,13 @@ export function resolveAccountAvatarUrl(
   if (custom && custom.startsWith("https://")) return custom;
   const seed = session?.avatarSeed?.trim() || session?.name?.trim() || fallbackName.trim() || "Blexsy Listener";
   return `https://api.dicebear.com/9.x/notionists/svg?seed=${encodeURIComponent(seed)}&backgroundColor=b6e3f4,c0aede,d1d4f9,c5e1a5,ffd5dc`;
+}
+
+export function isPrivateAvatarUrl(
+  session: AccountSessionView | null | undefined
+): boolean {
+  const url = session?.avatarUrl?.trim();
+  return Boolean(url && !url.startsWith("https://"));
 }
 
 export function mergeAccountLibrary(
@@ -118,32 +124,6 @@ export function mergeAccountLibrary(
   };
 }
 
-export function computeSyncedPositionMs(
-  snapshot: AccountPlayerSnapshot | null,
-  nowUnixSecs = Math.floor(Date.now() / 1000)
-): number {
-  const state = snapshot?.state;
-  if (!state) return 0;
-  let pos = Math.max(0, state.positionMs || 0);
-  if (state.playing && snapshot.updatedAt > 0) {
-    const refTime = snapshot.serverTime > 0 ? snapshot.serverTime : nowUnixSecs;
-    const elapsedMs = Math.max(0, refTime - snapshot.updatedAt) * 1000;
-    pos += elapsedMs;
-  }
-  const dur = state.track.durationMs;
-  if (dur && dur > 0) {
-    return Math.min(pos, dur);
-  }
-  return pos;
-}
-
-export function pausedAccountPlayback(snap: AccountPlayerSnapshot, recent?: Track | null) {
-  const state = snap.state;
-  if (!state?.track) return recent ? { queue: [recent], positionMs: 0 } : null;
-  const track = { ...state.track, youtubeId: state.youtubeId || state.track.youtubeId };
-  return { queue: [track, ...state.queue.filter(t => t.id !== track.id)], positionMs: computeSyncedPositionMs(snap) };
-}
-
 export function formatRelativeUnixTime(unixSecs: number, nowUnixSecs = Math.floor(Date.now() / 1000)): string {
   if (!unixSecs || unixSecs <= 0) return "Tidak diketahui";
   const diff = Math.max(0, nowUnixSecs - unixSecs);
@@ -151,46 +131,4 @@ export function formatRelativeUnixTime(unixSecs: number, nowUnixSecs = Math.floo
   if (diff < 3600) return `${Math.floor(diff / 60)} menit lalu`;
   if (diff < 86400) return `${Math.floor(diff / 3600)} jam lalu`;
   return `${Math.floor(diff / 86400)} hari lalu`;
-}
-
-export type RemotePlaybackAction = "pause_yield" | "takeover_play" | "none";
-
-export function decideRemotePlaybackAction(params: {
-  myDeviceId: string;
-  isLocallyPlaying: boolean;
-  prevSnapshot: AccountPlayerSnapshot | null;
-  nextSnapshot: AccountPlayerSnapshot | null;
-  lastPushedRevision: number;
-}): RemotePlaybackAction {
-  const { myDeviceId, isLocallyPlaying, prevSnapshot, nextSnapshot, lastPushedRevision } = params;
-  if (!myDeviceId || !nextSnapshot) return "none";
-  if (prevSnapshot && nextSnapshot.revision < prevSnapshot.revision) return "none";
-
-  // Ownership, not the remote playing flag, decides which device is authoritative. But a
-  // device that only holds a paused/dead ownership must not stop audio that is playing here —
-  // that is what made a phone/desktop pause on its own after a stale or paused owner.
-  if (
-    isLocallyPlaying &&
-    nextSnapshot.deviceId &&
-    nextSnapshot.deviceId !== myDeviceId &&
-    nextSnapshot.state?.playing === true
-  ) {
-    return "pause_yield";
-  }
-
-  if (!nextSnapshot.state || nextSnapshot.revision <= lastPushedRevision) return "none";
-
-  // Another device explicitly transferred active playback to this device -> start playing here
-  if (
-    !isLocallyPlaying &&
-    prevSnapshot !== null &&
-    nextSnapshot.revision > prevSnapshot.revision &&
-    nextSnapshot.deviceId === myDeviceId &&
-    prevSnapshot.deviceId !== myDeviceId &&
-    nextSnapshot.state.playing
-  ) {
-    return "takeover_play";
-  }
-
-  return "none";
 }

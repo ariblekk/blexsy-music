@@ -1,7 +1,6 @@
 import { SettingsDialog } from "@/components/settings-dialog";
 import { LibrarySidebar } from "@/components/library-sidebar";
 import { RightDock } from "@/components/right-dock";
-import { DeviceConnectPopover } from "@/components/device-connect-popover";
 import { MiniPlayer } from "@/components/mini-player";
 import { Slider } from "@/components/ui/slider";
 import { useAudioEngine } from "@/hooks/use-audio-engine";
@@ -24,11 +23,9 @@ import { formatTime } from "@/lib/format-time";
 import { createAudioFadeController } from "@/lib/audio-fade";
 import { BioHtml } from "@/lib/bio-html";
 import {
-  computeSyncedPositionMs,
-  decideRemotePlaybackAction,
   isCloudPlaylistId,
+  isPrivateAvatarUrl,
   mergeAccountLibrary,
-  pausedAccountPlayback,
   resolveAccountAvatarUrl,
 } from "@/lib/account-sync";
 import { getTrackArtists, type TrackArtistOption } from "@/lib/track-artists";
@@ -65,12 +62,9 @@ import {
   Mic2,
   Compass,
   FolderOpen,
-  MonitorSpeaker,
   PictureInPicture2,
 } from "lucide-react";
 import type {
-  AccountDevice,
-  AccountPlayerSnapshot,
   AccountSessionView,
   AccountSseEvent,
   AccountStats,
@@ -164,30 +158,35 @@ export default function App() {
 
   // Spotifree-rs Cloud Account State
   const [accountSession, setAccountSession] = useState<AccountSessionView | null>(null);
-  const accountSessionRef = useRef<AccountSessionView | null>(null);
-  accountSessionRef.current = accountSession;
   const [accountStats, setAccountStats] = useState<AccountStats | null>(null);
   const [defaultDeviceName, setDefaultDeviceName] = useState("Blexsy Desktop");
-  const [accountDevices, setAccountDevices] = useState<AccountDevice[]>([]);
-  const accountDevicesRef = useRef<AccountDevice[]>([]);
-  accountDevicesRef.current = accountDevices;
-  const [accountPlayer, setAccountPlayer] = useState<AccountPlayerSnapshot | null>(null);
-  const [isAccountSyncing, setIsAccountSyncing] = useState(false);
-  const [devicePopoverAnchor, setDevicePopoverAnchor] = useState<"top" | "bottom" | null>(null);
-  const accountPlayerRevisionRef = useRef(0);
-  const accountLastPushedRevisionRef = useRef(0);
-  const accountPlayerRef = useRef<AccountPlayerSnapshot | null>(null);
-  const yieldedToRemoteRef = useRef(false);
-  const ownershipRequestsRef = useRef(0);
+  const [accountAvatarDataUrl, setAccountAvatarDataUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isPrivateAvatarUrl(accountSession)) {
+      setAccountAvatarDataUrl(null);
+      return;
+    }
+    let cancelled = false;
+    invoke<string>("account_get_avatar")
+      .then((dataUrl) => {
+        if (!cancelled) setAccountAvatarDataUrl(dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setAccountAvatarDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountSession]);
+  const accountAvatarUrlRaw = accountSession?.avatarUrl?.trim() || "";
+  const customAccountAvatarUrl = accountAvatarUrlRaw.startsWith("https://")
+    ? accountAvatarUrlRaw
+    : accountAvatarDataUrl;
 
   // Audio Player State
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const currentTrackRef = useRef(currentTrack);
   currentTrackRef.current = currentTrack;
-  const radioSeedRef = useRef<Track | null>(null);
-  const queueSourceRef = useRef<"CONTEXT" | "RADIO">("CONTEXT");
-  const remoteEditRef = useRef<(body: Record<string, unknown>) => Promise<boolean>>(() => Promise.resolve(false));
-  const applyRemotePlayerSnapshotRef = useRef<(snap: AccountPlayerSnapshot) => void>(() => {});
   const [queue, setQueue] = useState<Track[]>([]);
   const [queueIndex, setQueueIndex] = useState<number>(-1);
   const [queueSource, setQueueSource] = useState<"CONTEXT" | "RADIO">("CONTEXT");
@@ -520,43 +519,15 @@ export default function App() {
     })();
   }, []);
 
-  // Hydrate once on startup/login. Never use the play/transfer path for restoration.
+  // Sync account data on login; playback restores only from this device.
   useEffect(() => {
     if (!accountSession) return;
     let cancelled = false;
-    const librarySync = invoke<AccountSyncPayload>("account_sync_library").then(cloud => {
+    invoke<AccountSyncPayload>("account_sync_library").then(cloud => {
       if (cancelled) return null;
       persistLibrary(mergeAccountLibrary(libraryRef.current, cloud));
       if (cloud.stats) setAccountStats(cloud.stats);
-      return cloud.history[0];
     }).catch(() => null);
-    invoke<AccountDevice[]>("account_get_devices").then(devices => {
-      if (!cancelled) setAccountDevices(devices);
-    }).catch(() => {});
-    invoke<AccountPlayerSnapshot>("account_get_player").then(async fetched => {
-      if (cancelled) return;
-      if (!accountPlayerRef.current || fetched.revision >= accountPlayerRef.current.revision) {
-        accountPlayerRef.current = fetched;
-        accountPlayerRevisionRef.current = fetched.revision;
-        setAccountPlayer(fetched);
-      }
-      const recent = accountPlayerRef.current.state ? null : await librarySync;
-      if (cancelled || localPlaybackRequestedRef.current) return;
-      const snap = accountPlayerRef.current;
-      // A foreign owner is mirrored directly by the bar; leave the local queue alone.
-      if (!snap || (snap.state && snap.deviceId && snap.deviceId !== accountSession.deviceId)) return;
-      const restored = pausedAccountPlayback(snap, recent);
-      if (!restored) return;
-      setCurrentTrack(restored.queue[0]);
-      setQueue(restored.queue);
-      setQueueIndex(0);
-      setDurationMs(restored.queue[0].durationMs || 0);
-      setPositionMs(restored.positionMs);
-      setQueueSource("CONTEXT");
-      setContextTitle(null);
-      setRadioSeed(null);
-      resetRadioSession([]);
-    }).catch(() => {});
     return () => { cancelled = true; };
   }, [accountSession?.userId, accountSession?.deviceId, persistLibrary, resetRadioSession]);
 
@@ -583,68 +554,6 @@ export default function App() {
     [showToast]
   );
 
-  /**
-   * Sends a track selection to the remote owner. Resolves `true` when the remote device
-   * accepted it, `false` when playback has no owner any more (caller should play locally).
-   */
-  const selectRemoteTrack = useCallback(async (track: Track, upcoming: Track[], snapHint?: AccountPlayerSnapshot | null): Promise<boolean> => {
-    const myDevId = accountSessionRef.current?.deviceId;
-    if (!myDevId) return false;
-    const send = async (snap: AccountPlayerSnapshot) => {
-      if (!snap.deviceId || snap.deviceId === myDevId) return false;
-      const next = await invoke<AccountPlayerSnapshot>("account_select_track", {
-        revision: snap.revision,
-        deviceId: snap.deviceId,
-        track,
-        queue: upcoming.slice(0, 100),
-      });
-      applyRemotePlayerSnapshotRef.current(next);
-      return true;
-    };
-    const cur = snapHint ?? accountPlayerRef.current;
-    try {
-      if (cur?.deviceId && cur.deviceId !== myDevId) return await send(cur);
-    } catch {
-      // Retry once with fresh revision below
-    }
-    const fresh = await invoke<AccountPlayerSnapshot>("account_get_player");
-    applyRemotePlayerSnapshotRef.current(fresh);
-    if (fresh.deviceId && fresh.deviceId !== myDevId) return await send(fresh);
-    return false;
-  }, []);
-
-  const ensurePlaybackOwnership = useCallback(async (explicit = false, selection?: { track: Track; queue: Track[] }) => {
-    if (!accountSession) return;
-    ownershipRequestsRef.current++;
-    try {
-      let snap = await invoke<AccountPlayerSnapshot>("account_get_player");
-      if (snap.deviceId && snap.deviceId !== accountSession.deviceId && !explicit) {
-        if (!selection) throw new Error("Pilih perangkat lewat Hubungkan ke perangkat.");
-        const next = await invoke<AccountPlayerSnapshot>("account_select_track", { ...selection, revision: snap.revision, deviceId: snap.deviceId });
-        applyRemotePlayerSnapshotRef.current(next);
-        return "remote";
-      }
-      if (snap.deviceId !== accountSession.deviceId) {
-        snap = await invoke<AccountPlayerSnapshot>("account_transfer_device", {
-          revision: snap.revision,
-          deviceId: accountSession.deviceId,
-        });
-      }
-      if (snap.conflict || snap.deviceId !== accountSession.deviceId) {
-        throw new Error("Pemutaran sudah berpindah perangkat. Coba Putar di sini lagi.");
-      }
-      if (snap.revision < accountPlayerRevisionRef.current) {
-        throw new Error("Status perangkat berubah. Coba lagi.");
-      }
-      accountPlayerRevisionRef.current = snap.revision;
-      accountPlayerRef.current = snap;
-      setAccountPlayer(snap);
-      yieldedToRemoteRef.current = false;
-    } finally {
-      ownershipRequestsRef.current--;
-    }
-  }, [accountSession]);
-
   // Load and play a track at a specific queue index
   const loadAndPlayQueueIndex = useCallback(
     async (
@@ -668,14 +577,6 @@ export default function App() {
       pendingSeekMsRef.current = startPosMs > 0 ? startPosMs : null;
 
       if (!autoPlay) return;
-
-      try {
-        if (await ensurePlaybackOwnership(false, { track, queue: targetQueue.slice(targetIdx + 1, targetIdx + 101) }) === "remote") return;
-      } catch (err) {
-        if (reqId === playbackRequestIdRef.current) showToast(String(err));
-        return;
-      }
-      if (reqId !== playbackRequestIdRef.current) return;
 
       try {
         const res = await resolveOrPrefetchStream(track, forceRefresh);
@@ -723,7 +624,6 @@ export default function App() {
       }
     },
     [
-      ensurePlaybackOwnership,
       ensureWebAudioChain,
       invalidatePrefetchCache,
       isMuted,
@@ -834,26 +734,16 @@ export default function App() {
         setQueue(normalized);
         loadAndPlayQueueIndex(normalized, targetIdx, 0, true);
       };
-      const remoteSnap = accountPlayerRef.current;
-      if (accountSessionRef.current && remoteSnap?.deviceId && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
-        void selectRemoteTrack(track, normalized.slice(targetIdx + 1, targetIdx + 101), remoteSnap)
-          .then((handled) => {
-            // Owner vanished (closed/slept): fall through to local playback.
-            if (!handled) startLocal();
-          })
-          .catch((err) => showToast(String(err)));
-        return;
-      }
       startLocal();
     },
-    [loadAndPlayQueueIndex, resetRadioSession, selectRemoteTrack, showToast]
+    [loadAndPlayQueueIndex, resetRadioSession, showToast]
   );
 
   // Seamless Start Song Radio: NEVER restarts the currently playing song from 0:00!
   const startSongRadio = useCallback(
-    (seed: Track, fromRemote = false) => {
+    (seed: Track) => {
       const startLocal = () => {
-        const isSameTrack = !fromRemote && currentTrack != null && sameTrack(currentTrack, seed);
+        const isSameTrack = currentTrack != null && sameTrack(currentTrack, seed);
         const effectiveSeed = isSameTrack && currentTrack ? currentTrack : seed;
         const headEntry: Track = {
           ...effectiveSeed,
@@ -878,39 +768,12 @@ export default function App() {
         fetchAndAppendRadio(effectiveSeed);
         showToast(`Membuat antrean Radio: ${effectiveSeed.title}`);
       };
-      const remoteSnap = accountPlayerRef.current;
-      if (!fromRemote && accountSessionRef.current && remoteSnap?.deviceId && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
-        void remoteEditRef
-          .current({ radioSeed: seed })
-          .then((handled) => {
-            // Owner vanished (closed/slept): start the radio locally.
-            if (!handled) startLocal();
-          })
-          .catch((err) => showToast(String(err)));
-        return;
-      }
       startLocal();
     },
     [currentTrack, fetchAndAppendRadio, loadAndPlayQueueIndex, resetRadioSession, showToast]
   );
 
   const togglePlayPause = useCallback(async () => {
-    const remoteSnap = accountPlayerRef.current;
-    if (remoteSnap?.deviceId && accountSessionRef.current && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
-      void invoke<AccountPlayerSnapshot>("account_set_playing", {
-        revision: remoteSnap.revision,
-        deviceId: remoteSnap.deviceId,
-        playing: !remoteSnap.state?.playing,
-      })
-        .then((next) => applyRemotePlayerSnapshotRef.current(next))
-        .catch(async (err) => {
-          // Owner may have gone offline; refresh so the bar leaves remote mode.
-          const fresh = await invoke<AccountPlayerSnapshot>("account_get_player").catch(() => null);
-          if (fresh) applyRemotePlayerSnapshotRef.current(fresh);
-          showToast(String(err));
-        });
-      return;
-    }
     waitingForRadioRef.current = false;
     const audioEl = audioRef.current;
     if (!audioEl || !currentTrack) return;
@@ -920,14 +783,7 @@ export default function App() {
     }
     const targetVol = isMuted ? 0 : volume;
     if (audioEl.paused || audioFadeRef.current.isPausing) {
-      const reqId = ++playbackRequestIdRef.current;
-      try {
-        await ensurePlaybackOwnership();
-      } catch (err) {
-        showToast(String(err));
-        return;
-      }
-      if (reqId !== playbackRequestIdRef.current) return;
+      ++playbackRequestIdRef.current;
       const wasPaused = audioEl.paused;
       audioFadeRef.current.cancel();
       ensureWebAudioChain(
@@ -953,7 +809,6 @@ export default function App() {
     }
   }, [
     currentTrack,
-    ensurePlaybackOwnership,
     ensureWebAudioChain,
     isMuted,
     loadAndPlayQueueIndex,
@@ -981,21 +836,8 @@ export default function App() {
         waitingForRadioRef.current = true;
       }
     };
-    const remoteSnap = accountPlayerRef.current;
-    if (remoteSnap?.deviceId && accountSessionRef.current && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
-      const upcoming = remoteSnap.state?.queue ?? [];
-      if (upcoming[0]) {
-        void selectRemoteTrack(upcoming[0], upcoming.slice(1), remoteSnap)
-          .then((handled) => {
-            // Owner vanished: advance the local queue instead of doing nothing.
-            if (!handled) advanceLocal();
-          })
-          .catch((err) => showToast(String(err)));
-      }
-      return;
-    }
     advanceLocal();
-  }, [currentTrack, loadAndPlayQueueIndex, queue, queueIndex, repeatMode, selectRemoteTrack, showToast, startSongRadio,
+  }, [currentTrack, loadAndPlayQueueIndex, queue, queueIndex, repeatMode, showToast, startSongRadio,
     queueSource, radioSeed, radioRetryAt, settings.autoplayEnabled, fetchAndAppendRadio]);
 
   useEffect(() => {
@@ -1005,10 +847,6 @@ export default function App() {
   }, [queue, queueIndex, loadAndPlayQueueIndex]);
 
   const playPrevious = useCallback(() => {
-    const remoteSnap = accountPlayerRef.current;
-    if (remoteSnap?.deviceId && accountSessionRef.current && remoteSnap.deviceId !== accountSessionRef.current.deviceId) {
-      return;
-    }
     const audioEl = audioRef.current;
     if (audioEl && audioEl.currentTime > 3) {
       audioEl.currentTime = 0;
@@ -1023,14 +861,6 @@ export default function App() {
 
   const seekToMs = useCallback(
     (ms: number) => {
-      const remoteSnap = accountPlayerRef.current;
-      if (
-        remoteSnap?.deviceId &&
-        accountSession &&
-        remoteSnap.deviceId !== accountSession.deviceId
-      ) {
-        return;
-      }
       const clamped = Math.max(0, Math.min(durationMs || 0, ms));
       latestPositionMsRef.current = clamped;
       setPositionMs(clamped);
@@ -1043,26 +873,11 @@ export default function App() {
       }
       setDiscordSyncNonce((n) => n + 1);
     },
-    [durationMs, accountSession]
+    [durationMs]
   );
-
-  const remoteQueue = (): Track[] | null => {
-    const snap = accountPlayerRef.current;
-    if (!snap?.deviceId || !accountSessionRef.current || snap.deviceId === accountSessionRef.current.deviceId) return null;
-    return snap.state?.track ? [snap.state.track, ...snap.state.queue] : null;
-  };
 
   const addToQueue = useCallback(
     (track: Track, isNext: boolean) => {
-      const mirror = remoteQueue();
-      if (mirror) {
-        const entry: Track = { ...track, queueEntryId: `${track.id}-${Date.now()}`, queueTier: "USER_QUEUE" };
-        if (isNext) mirror.splice(1, 0, entry);
-        else mirror.push(entry);
-        remoteEditRef.current({ queue: mirror.slice(1) }).catch(() => {});
-        showToast(isNext ? "Diputar berikutnya" : "Ditambahkan ke antrean");
-        return;
-      }
       setQueue((prev) => {
         const copy = [...prev];
         const entry: Track = {
@@ -1092,13 +907,6 @@ export default function App() {
 
   const removeFromQueue = useCallback(
     (targetIdx: number) => {
-      const mirror = remoteQueue();
-      if (mirror) {
-        if (targetIdx === 0 || targetIdx >= mirror.length) return;
-        mirror.splice(targetIdx, 1);
-        remoteEditRef.current({ queue: mirror.slice(1) }).catch(() => {});
-        return;
-      }
       if (targetIdx === queueIndex) return;
       setQueue((prev) => prev.filter((_, idx) => idx !== targetIdx));
       if (targetIdx < queueIndex) {
@@ -1109,14 +917,6 @@ export default function App() {
   );
 
   const reorderQueue = useCallback((fromIdx: number, toIdx: number) => {
-    const mirror = remoteQueue();
-    if (mirror) {
-      if (fromIdx === 0 || toIdx === 0 || fromIdx >= mirror.length || toIdx >= mirror.length) return;
-      const [moved] = mirror.splice(fromIdx, 1);
-      mirror.splice(toIdx, 0, moved);
-      remoteEditRef.current({ queue: mirror.slice(1) }).catch(() => {});
-      return;
-    }
     const { items, activeIndex } = reorderQueueWithIndex(
       queueRef.current,
       queueIndexRef.current,
@@ -1135,7 +935,6 @@ export default function App() {
       if (next) {
         setIsFullscreen(false);
         setShowFullLyrics(false);
-        setDevicePopoverAnchor(null);
       }
     } catch {
       // Ignore window resize errors in non-Tauri preview
@@ -1207,20 +1006,6 @@ export default function App() {
       else if (ev.payload === "prev") playPrevious();
       else if (ev.payload === "quit") {
         const cur = latestSnapshotRef.current;
-        // Tell the account this device stopped playing so the other device does not
-        // keep mirroring a player that is about to exit (best-effort, exit never waits).
-        const playerSnap = accountPlayerRef.current;
-        if (
-          playerSnap?.deviceId &&
-          playerSnap.deviceId === accountSessionRef.current?.deviceId &&
-          playerSnap.state
-        ) {
-          invoke("account_set_playing", {
-            revision: playerSnap.revision,
-            deviceId: playerSnap.deviceId,
-            playing: false,
-          }).catch(() => {});
-        }
         if (cur.currentTrack) {
           invoke("save_playback_snapshot", {
             snapshot: {
@@ -1352,153 +1137,13 @@ export default function App() {
   }, [currentTrack?.id, queue.length, queueSource, contextTitle, isPlaying, flushPlaybackSnapshot]);
 
   // Spotifree-rs Cloud Account Actions & Sync
-  const pushRemoteEdit = useCallback(
-    (body: Record<string, unknown>) => {
-      /** Resolves `true` when the remote owner accepted the edit. */
-      const run = async (): Promise<boolean> => {
-        const myDevId = accountSessionRef.current?.deviceId;
-        const send = async (snap: AccountPlayerSnapshot) => {
-          if (!snap.deviceId || snap.deviceId === myDevId) return false;
-          const next = await invoke<AccountPlayerSnapshot>("account_remote_edit", {
-            ...body,
-            revision: snap.revision,
-            deviceId: snap.deviceId,
-          });
-          applyRemotePlayerSnapshotRef.current(next);
-          return true;
-        };
-        const cur = accountPlayerRef.current;
-        try {
-          if (cur?.deviceId && cur.deviceId !== myDevId) return await send(cur);
-        } catch {
-          // Retry once with fresh revision below
-        }
-        const fresh = await invoke<AccountPlayerSnapshot>("account_get_player");
-        applyRemotePlayerSnapshotRef.current(fresh);
-        if (fresh.deviceId && fresh.deviceId !== myDevId) return await send(fresh);
-        return false;
-      };
-      return run();
-    },
-    []
-  );
-  remoteEditRef.current = pushRemoteEdit;
-
-  const applyRemotePlayerSnapshot = useCallback(
-    (snap: AccountPlayerSnapshot, devicesList?: AccountDevice[]) => {
-      const prev = accountPlayerRef.current;
-      if (prev && snap.revision < prev.revision) return;
-      accountPlayerRevisionRef.current = snap.revision;
-      accountPlayerRef.current = snap;
-      setAccountPlayer(snap);
-
-      const myDeviceId = accountSession?.deviceId;
-      if (!myDeviceId) return;
-      if (snap.deviceId && snap.deviceId !== myDeviceId) {
-        if (ownershipRequestsRef.current === 0) ++playbackRequestIdRef.current;
-        waitingForRadioRef.current = false;
-        yieldedToRemoteRef.current = true;
-      }
-
-      const audioEl = audioRef.current;
-      const locallyPlaying = Boolean(audioEl && !audioEl.paused);
-      if (snap.deviceId === myDeviceId && snap.state?.transport && prev?.revision !== snap.revision) {
-        if (!snap.state.playing) { ++playbackRequestIdRef.current; audioEl?.pause(); return; }
-        if (audioEl?.src && currentTrackRef.current?.id === snap.state.track.id) {
-          audioFadeRef.current.cancel();
-          void audioEl.play().catch(err => showToast(String(err)));
-          return;
-        }
-      }
-      const remoteState = snap.state;
-      if (snap.deviceId === myDeviceId && remoteState && prev?.revision !== snap.revision) {
-        if (remoteState.remote_radio && remoteState.radio_seed) {
-          startSongRadio(remoteState.radio_seed, true);
-          return;
-        }
-        if (remoteState.remote_queue) {
-          setQueue([remoteState.track, ...remoteState.queue]);
-          setQueueIndex(0);
-        }
-      }
-      const needsReload = Boolean(
-        snap.deviceId === myDeviceId &&
-        snap.state?.transport &&
-        snap.state.playing &&
-        prev?.revision !== snap.revision &&
-        (!audioEl?.src || currentTrackRef.current?.id !== snap.state.track.id)
-      );
-      const action = snap.deviceId === myDeviceId && (snap.state?.selection || needsReload) && prev?.revision !== snap.revision ? "takeover_play" : decideRemotePlaybackAction({
-        myDeviceId,
-        isLocallyPlaying: locallyPlaying,
-        prevSnapshot: prev,
-        nextSnapshot: snap,
-        lastPushedRevision: accountLastPushedRevisionRef.current,
-      });
-
-      if (action === "pause_yield") {
-        yieldedToRemoteRef.current = true;
-        if (audioEl && !audioEl.paused) {
-          setIsPlaying(false);
-          audioFadeRef.current.fadeTo(audioEl, 0, 180, { pauseOnComplete: true });
-        }
-        const devName =
-          (devicesList || accountDevicesRef.current).find((d) => d.id === snap.deviceId)?.name ||
-          "perangkat lain";
-        showToast(`Dijeda — sedang diputar di ${devName}`);
-      } else if (action === "takeover_play" && ownershipRequestsRef.current === 0 && snap.state?.track) {
-        yieldedToRemoteRef.current = false;
-        accountLastPushedRevisionRef.current = snap.revision;
-        const st = snap.state;
-        const syncedPos = computeSyncedPositionMs(snap);
-        const mergedQueue: Track[] = [
-          st.track,
-          ...st.queue.filter((t) => t.id !== st.track.id),
-        ].map((t, i) => ({
-          ...t,
-          youtubeId: i === 0 && st.youtubeId ? st.youtubeId : t.youtubeId,
-          queueEntryId: `${t.id}-handoff-${i}-${Date.now()}`,
-          queueTier: "CONTEXT",
-        }));
-        const handoffRadio = st.radio_enabled ? st.radio_seed ?? null : null;
-        resetRadioSession(handoffRadio ? [handoffRadio] : []);
-        setQueueSource(handoffRadio ? "RADIO" : "CONTEXT");
-        setContextTitle(handoffRadio ? null : "Lanjutan Perangkat");
-        setRadioSeed(handoffRadio);
-        setQueue(mergedQueue);
-        loadAndPlayQueueIndexRef.current(mergedQueue, 0, syncedPos, true).catch(() => {});
-        if (handoffRadio) fetchAndAppendRadio(handoffRadio);
-        showToast(`Melanjutkan "${st.track.title}" di perangkat ini`);
-      }
-    },
-    [accountSession?.deviceId, resetRadioSession, showToast, startSongRadio, fetchAndAppendRadio]
-  );
-  applyRemotePlayerSnapshotRef.current = applyRemotePlayerSnapshot;
-
-  const refreshAccountDevicesAndPlayer = useCallback(async () => {
-    try {
-      const [devices, playerSnap] = await Promise.all([
-        invoke<AccountDevice[]>("account_get_devices").catch(() => []),
-        invoke<AccountPlayerSnapshot>("account_get_player").catch(() => null),
-      ]);
-      setAccountDevices(devices);
-      if (playerSnap) {
-        applyRemotePlayerSnapshot(playerSnap, devices);
-      }
-    } catch {
-      // Ignore transient network errors
-    }
-  }, [applyRemotePlayerSnapshot]);
-
   const syncAccountLibrary = useCallback(
     async (silent = false) => {
-      setIsAccountSyncing(true);
       try {
         const cloud = await invoke<AccountSyncPayload>("account_sync_library");
         const merged = mergeAccountLibrary(libraryRef.current, cloud);
         persistLibrary(merged);
         if (cloud.stats) setAccountStats(cloud.stats);
-        await refreshAccountDevicesAndPlayer();
         if (!silent) {
           showToast(
             `Tersinkron: ${cloud.favorites?.length ?? 0} disukai, ${cloud.playlists.length} playlist, ${cloud.savedAlbums?.length ?? 0} album & ${cloud.followedArtists?.length ?? 0} artis`
@@ -1509,15 +1154,11 @@ export default function App() {
         if (msg.includes("kedaluwarsa")) {
           setAccountSession(null);
           setAccountStats(null);
-          setAccountDevices([]);
-          setAccountPlayer(null);
         }
         if (!silent) showToast(msg);
-      } finally {
-        setIsAccountSyncing(false);
       }
     },
-    [persistLibrary, refreshAccountDevicesAndPlayer, showToast]
+    [persistLibrary, showToast]
   );
 
   const handleAccountLogin = useCallback(
@@ -1616,53 +1257,8 @@ export default function App() {
     await invoke("account_logout").catch(() => {});
     setAccountSession(null);
     setAccountStats(null);
-    setAccountDevices([]);
-    setAccountPlayer(null);
-    accountPlayerRef.current = null;
-    accountPlayerRevisionRef.current = 0;
-    accountLastPushedRevisionRef.current = 0;
-    yieldedToRemoteRef.current = false;
     showToast("Keluar dari akun Blexsy");
   }, [showToast]);
-
-  const handleAccountRenameDevice = useCallback(
-    async (deviceId: string, name: string) => {
-      if (!accountSession) return;
-      try {
-        const clean = await invoke<string>("account_rename_device", { deviceId, name });
-        if (deviceId === accountSession.deviceId) {
-          setAccountSession((prev) => (prev ? { ...prev, deviceName: clean } : prev));
-        }
-        await refreshAccountDevicesAndPlayer();
-        showToast(`Nama perangkat diubah ke "${clean}"`);
-      } catch (err) {
-        showToast(String(err));
-      }
-    },
-    [accountSession, refreshAccountDevicesAndPlayer, showToast]
-  );
-
-  const handleAccountRevokeDevice = useCallback(
-    async (deviceId: string) => {
-      if (!accountSession) return;
-      try {
-        await invoke("account_revoke_device", { deviceId });
-        if (deviceId === accountSession.deviceId) {
-          setAccountSession(null);
-          setAccountStats(null);
-          setAccountDevices([]);
-          setAccountPlayer(null);
-          showToast("Sesi perangkat ini dicabut");
-        } else {
-          await refreshAccountDevicesAndPlayer();
-          showToast("Perangkat dikeluarkan dari akun");
-        }
-      } catch (err) {
-        showToast(String(err));
-      }
-    },
-    [accountSession, refreshAccountDevicesAndPlayer, showToast]
-  );
 
   const handleAccountChangePassword = useCallback(
     async (currentPassword: string, newPassword: string, revokeOtherSessions: boolean) => {
@@ -1671,12 +1267,9 @@ export default function App() {
         newPassword,
         revokeOtherSessions,
       });
-      if (revokeOtherSessions) {
-        await refreshAccountDevicesAndPlayer();
-      }
       showToast("Password akun berhasil diubah");
     },
-    [refreshAccountDevicesAndPlayer, showToast]
+    [showToast]
   );
 
   const handleAccountDeleteAccount = useCallback(
@@ -1684,78 +1277,9 @@ export default function App() {
       await invoke("account_delete_account", { password });
       setAccountSession(null);
       setAccountStats(null);
-      setAccountDevices([]);
-      setAccountPlayer(null);
-      accountPlayerRef.current = null;
-      accountPlayerRevisionRef.current = 0;
-      accountLastPushedRevisionRef.current = 0;
       showToast("Akun berhasil dihapus permanen");
     },
     [showToast]
-  );
-
-  const handleAccountResumeHere = useCallback(async () => {
-    if (!accountSession) return;
-    try {
-      await ensurePlaybackOwnership(true);
-      const snap = accountPlayerRef.current;
-      if (!snap?.state?.track) {
-        showToast("Belum ada pemutaran tersimpan di akun.");
-        return;
-      }
-      const st = snap.state;
-      if (!st) return;
-      const syncedPos = computeSyncedPositionMs(snap);
-      const mergedQueue = [
-        st.track,
-        ...st.queue.filter((t) => t.id !== st.track.id),
-      ].map((t, i) => ({
-        ...t,
-        youtubeId: i === 0 && st.youtubeId ? st.youtubeId : t.youtubeId,
-        queueEntryId: `${t.id}-handoff-${i}-${Date.now()}`,
-        queueTier: "CONTEXT",
-      }));
-      resetRadioSession([]);
-      setQueueSource("CONTEXT");
-      setContextTitle("Lanjutan Perangkat");
-      setRadioSeed(null);
-      setQueue(mergedQueue);
-      await loadAndPlayQueueIndex(mergedQueue, 0, syncedPos, true);
-      showToast(`Melanjutkan "${st.track.title}" di perangkat ini`);
-    } catch (err) {
-      showToast(String(err));
-    }
-  }, [accountSession, ensurePlaybackOwnership, loadAndPlayQueueIndex, resetRadioSession, showToast]);
-
-  const handleAccountTransferDevice = useCallback(
-    async (targetDeviceId: string) => {
-      if (!accountSession) return;
-      try {
-        const snap = await invoke<AccountPlayerSnapshot>("account_transfer_device", {
-          revision: accountPlayerRevisionRef.current,
-          deviceId: targetDeviceId,
-        });
-        if (snap.conflict || snap.deviceId !== targetDeviceId) {
-          applyRemotePlayerSnapshot(snap);
-          throw new Error("Gagal memindahkan pemutaran. Coba lagi.");
-        }
-        accountPlayerRevisionRef.current = snap.revision;
-        accountLastPushedRevisionRef.current = snap.revision;
-        accountPlayerRef.current = snap;
-        setAccountPlayer(snap);
-        if (targetDeviceId !== accountSession.deviceId) ++playbackRequestIdRef.current;
-        if (targetDeviceId !== accountSession.deviceId && audioRef.current && !audioRef.current.paused) {
-          yieldedToRemoteRef.current = true;
-          setIsPlaying(false);
-          audioFadeRef.current.fadeTo(audioRef.current, 0, 180, { pauseOnComplete: true });
-        }
-        await refreshAccountDevicesAndPlayer();
-        showToast("Pemutaran dialihkan ke perangkat tujuan");
-      } catch (err) {
-        showToast(String(err));
-      }
-    },
-    [accountSession, applyRemotePlayerSnapshot, refreshAccountDevicesAndPlayer, showToast]
   );
 
   const refreshAccountProfile = useCallback(() => {
@@ -1779,11 +1303,10 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Refresh profile, devices & remote player whenever user opens Profile tab while signed in
+  // Refresh profile and stats when Profile opens.
   useEffect(() => {
     if (!accountSession?.userId || activeTab !== "profile" || currentRoute.kind !== "tab") return;
     refreshAccountProfile();
-    refreshAccountDevicesAndPlayer();
     invoke<AccountStats>("account_get_stats")
       .then(setAccountStats)
       .catch(() => {});
@@ -1791,80 +1314,15 @@ export default function App() {
     accountSession?.userId,
     activeTab,
     currentRoute.kind,
-    refreshAccountDevicesAndPlayer,
     refreshAccountProfile,
   ]);
-
-  // Low-frequency fallback polling (primary real-time sync arrives via SSE /v1/me/events)
-  useEffect(() => {
-    if (!accountSession) return;
-    const interval = setInterval(() => {
-      invoke<AccountPlayerSnapshot>("account_get_player")
-        .then((snap) => {
-          if (snap) applyRemotePlayerSnapshot(snap);
-        })
-        .catch(() => {});
-    }, 20000);
-    return () => clearInterval(interval);
-  }, [accountSession, applyRemotePlayerSnapshot]);
-
-  useEffect(() => {
-    radioSeedRef.current = radioSeed;
-    queueSourceRef.current = queueSource;
-  }, [radioSeed, queueSource]);
-
-  // State writes never claim ownership; only explicit transfer before audio starts may do that.
-  const pushAccountPlayerState = useCallback(
-    async () => {
-      if (!accountSession || !localPlaybackRequestedRef.current) return;
-      const cur = latestSnapshotRef.current;
-      const track = cur.currentTrack;
-      if (!track || !track.youtubeId) return;
-      const upcoming = cur.queue.slice(Math.max(0, queueIndexRef.current + 1), queueIndexRef.current + 51);
-      const playingNow = Boolean(
-        audioRef.current && !audioRef.current.paused && !audioFadeRef.current.isPausing
-      );
-      const effectiveVol = isMuted ? 0 : volume;
-      const repeatWire = repeatMode === "ONE" ? "track" : repeatMode === "ALL" ? "context" : "off";
-
-      if (yieldedToRemoteRef.current) return;
-      const owner = accountPlayerRef.current?.deviceId;
-      if (owner && owner !== accountSession.deviceId) return;
-      try {
-        const snap = await invoke<AccountPlayerSnapshot>("account_push_player", {
-          revision: accountPlayerRevisionRef.current,
-          track,
-          youtubeId: track.youtubeId,
-          positionMs: Math.floor(latestPositionMsRef.current),
-          playing: playingNow,
-          queue: upcoming,
-          volume: effectiveVol,
-          shuffle: false,
-          repeat: repeatWire,
-          radioSeed: queueSourceRef.current === "RADIO" ? radioSeedRef.current : null,
-        });
-        if (snap.conflict) {
-          applyRemotePlayerSnapshot(snap);
-          return;
-        }
-        if (snap.revision < accountPlayerRevisionRef.current) return;
-        accountPlayerRevisionRef.current = snap.revision;
-        accountLastPushedRevisionRef.current = snap.revision;
-        accountPlayerRef.current = snap;
-        setAccountPlayer(snap);
-      } catch {
-        // Best-effort cloud player sync
-      }
-    },
-    [accountSession, applyRemotePlayerSnapshot, isMuted, repeatMode, volume]
-  );
 
   const syncAccountLibraryRef = useRef(syncAccountLibrary);
   syncAccountLibraryRef.current = syncAccountLibrary;
   const lastSsePlayerRevRef = useRef<number | null>(null);
   const lastSseLibrarySyncAtRef = useRef(0);
 
-  // Real-time SSE listener (/v1/me/events) for instant device handoff, auto-pause, & library/profile sync
+  // Account events update library/profile only; playback remains local.
   useEffect(() => {
     if (!accountSession) {
       lastSsePlayerRevRef.current = null;
@@ -1892,7 +1350,7 @@ export default function App() {
     listen<AccountSseEvent>("account-sse-event", (ev) => {
       if (disposed) return;
       const payload = ev.payload;
-      const incomingRev = payload.player?.revision ?? null;
+      const incomingRev = payload.playerRevision ?? null;
       const isPlayerRevChange =
         incomingRev !== null &&
         lastSsePlayerRevRef.current !== null &&
@@ -1910,9 +1368,6 @@ export default function App() {
         scheduleSilentSync();
       }
 
-      if (payload.player) {
-        applyRemotePlayerSnapshot(payload.player);
-      }
     }).then((fn) => {
       if (disposed) fn();
       else unlistenSse = fn;
@@ -1922,8 +1377,6 @@ export default function App() {
       if (disposed) return;
       setAccountSession(null);
       setAccountStats(null);
-      setAccountDevices([]);
-      setAccountPlayer(null);
       showToast("Sesi akun dicabut dari perangkat lain");
     }).then((fn) => {
       if (disposed) fn();
@@ -1936,24 +1389,7 @@ export default function App() {
       unlistenSse?.();
       unlistenRevoked?.();
     };
-  }, [accountSession?.userId, applyRemotePlayerSnapshot, refreshAccountProfile, showToast]);
-
-  useEffect(() => {
-    if (!accountSession || !currentTrack?.youtubeId) return;
-    if (yieldedToRemoteRef.current) return;
-    const timer = setTimeout(() => {
-      pushAccountPlayerState();
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [accountSession, currentTrack?.id, currentTrack?.youtubeId, isPlaying, pushAccountPlayerState]);
-
-  useEffect(() => {
-    if (!accountSession || !isPlaying || !currentTrack?.youtubeId) return;
-    const interval = setInterval(() => {
-      pushAccountPlayerState();
-    }, 15000);
-    return () => clearInterval(interval);
-  }, [accountSession, isPlaying, currentTrack?.youtubeId, pushAccountPlayerState]);
+  }, [accountSession?.userId, refreshAccountProfile, showToast]);
 
   useEffect(() => {
     if (!currentTrack || !isPlaying) return;
@@ -1967,9 +1403,11 @@ export default function App() {
     return () => window.removeEventListener("beforeunload", onUnload);
   }, [flushPlaybackSnapshot]);
 
-  // Fetch Synced Lyrics when currentTrack changes
+  const lyricsTrack = currentTrack;
+
+  // Fetch Synced Lyrics when the displayed track changes
   useEffect(() => {
-    if (!currentTrack) {
+    if (!lyricsTrack) {
       setLyricsData(null);
       setTranslatedLines({});
       translatedTrackIdRef.current = null;
@@ -1980,7 +1418,7 @@ export default function App() {
     setLyricsData(null);
     setTranslatedLines({});
     translatedTrackIdRef.current = null;
-    invoke<LyricsResult>("get_lyrics", { track: currentTrack })
+    invoke<LyricsResult>("get_lyrics", { track: lyricsTrack })
       .then((res) => {
         if (!cancelled) setLyricsData(res);
       })
@@ -1993,7 +1431,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentTrack?.id]);
+  }, [lyricsTrack?.id]);
 
   // Load Artist Profile & Song Credits for Right Dock
   useEffect(() => {
@@ -2059,7 +1497,7 @@ export default function App() {
 
   // Translate lyrics when showTranslation is enabled
   useEffect(() => {
-    const trackId = currentTrack?.id;
+    const trackId = lyricsTrack?.id;
     if (
       !showTranslation ||
       !trackId ||
@@ -2092,7 +1530,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentTrack?.id, lyricsData, showTranslation]);
+  }, [lyricsTrack?.id, lyricsData, showTranslation]);
 
   // Global Keyboard Shortcuts (Space, F11, Escape, Ctrl+K/F/M, M, L, Arrows, Ctrl+Left/Right)
   useEffect(() => {
@@ -2106,7 +1544,6 @@ export default function App() {
         toggleFullscreen();
       } else if (e.key === "Escape") {
         if (isMiniPlayer) toggleMiniPlayer();
-        else if (devicePopoverAnchor) setDevicePopoverAnchor(null);
         else if (showCommandPalette) setShowCommandPalette(false);
         else if (contextMenu) setContextMenu(null);
         else if (artistPickerTrack) setArtistPickerTrack(null);
@@ -2166,7 +1603,6 @@ export default function App() {
     artistPickerTrack,
     contextMenu,
     currentTrack,
-    devicePopoverAnchor,
     handleVolumeUpdate,
     isFullscreen,
     isMiniPlayer,
@@ -2676,61 +2112,14 @@ export default function App() {
     />
   );
 
-  const isRemoteDeviceActive = Boolean(
-    accountSession &&
-      accountPlayer?.state &&
-      accountPlayer.deviceId &&
-      accountPlayer.deviceId !== accountSession.deviceId
-  );
-
-  // Mirror the account snapshot in the bar without changing the local queue or audio.
-  const barPlaying = isRemoteDeviceActive ? !!accountPlayer?.state?.playing : isPlaying;
-  const toggleBarPlaying = () => {
-    if (!isRemoteDeviceActive || !accountPlayer) return togglePlayPause();
-    void invoke<AccountPlayerSnapshot>("account_set_playing", { revision: accountPlayer.revision, deviceId: accountPlayer.deviceId, playing: !barPlaying })
-      .then(snap => applyRemotePlayerSnapshot(snap))
-      .catch(async (err) => {
-        // Owner may have gone offline; refresh so the bar leaves remote mode.
-        const fresh = await invoke<AccountPlayerSnapshot>("account_get_player").catch(() => null);
-        if (fresh) applyRemotePlayerSnapshot(fresh);
-        showToast(String(err));
-      });
-  };
-  const barTrack = isRemoteDeviceActive ? accountPlayer?.state?.track : currentTrack;
-
-  // Prewarm the mirrored remote track's stream URL so handing playback back to this desktop
-  // only has to buffer, not resolve. Metadata only; no audio is fetched.
-  const mirroredYoutubeId = isRemoteDeviceActive ? accountPlayer?.state?.youtubeId : null;
-  useEffect(() => {
-    if (!isRemoteDeviceActive || !barTrack) return;
-    prefetchTrackStream({ ...barTrack, youtubeId: mirroredYoutubeId || barTrack.youtubeId });
-  }, [isRemoteDeviceActive, barTrack?.id, mirroredYoutubeId, prefetchTrackStream]);
-  const [remoteElapsed, setRemoteElapsed] = useState(0);
-  useEffect(() => {
-    setRemoteElapsed(0);
-    if (!isRemoteDeviceActive || !barPlaying) return;
-    const start = performance.now();
-    const timer = window.setInterval(() => setRemoteElapsed(performance.now() - start), 500);
-    return () => clearInterval(timer);
-  }, [isRemoteDeviceActive, barPlaying, accountPlayer]);
-  const barPositionMs = isRemoteDeviceActive ? Math.min(barTrack?.durationMs || Infinity, computeSyncedPositionMs(accountPlayer) + (barPlaying ? remoteElapsed : 0)) : displayPositionMs;
-  const barDurationMs = isRemoteDeviceActive ? (barTrack?.durationMs ?? 0) : durationMs;
+  const barPlaying = isPlaying;
+  const toggleBarPlaying = togglePlayPause;
+  const barTrack = currentTrack;
+  const barPositionMs = displayPositionMs;
+  const barDurationMs = durationMs;
   const maxSeekMs = Math.max(1000, Math.round(barDurationMs));
 
-  const toggleDevicePopover = useCallback(
-    (anchor: "top" | "bottom", e: React.MouseEvent) => {
-      e.stopPropagation();
-      const willOpen = devicePopoverAnchor !== anchor;
-      setDevicePopoverAnchor(willOpen ? anchor : null);
-      if (willOpen && accountSession) {
-        refreshAccountDevicesAndPlayer();
-      }
-    },
-    [accountSession, devicePopoverAnchor, refreshAccountDevicesAndPlayer]
-  );
-
-  const openBarDetails = (e: React.MouseEvent) => {
-    if (isRemoteDeviceActive) return toggleDevicePopover("bottom", e);
+  const openBarDetails = () => {
     setRightDockMode("NOW_PLAYING");
     setShowRightDock(!(showRightDock && rightDockMode === "NOW_PLAYING"));
   };
@@ -2740,7 +2129,6 @@ export default function App() {
       className="app-shell"
       onClick={() => {
         if (contextMenu) setContextMenu(null);
-        if (devicePopoverAnchor) setDevicePopoverAnchor(null);
       }}
     >
       {audioElement}
@@ -2854,33 +2242,6 @@ export default function App() {
         </div>
 
         <div className="topbar-right">
-          <div className="device-connect-wrap">
-            <button
-              className={`topbar-circle-btn ${
-                devicePopoverAnchor === "top" || isRemoteDeviceActive ? "active" : ""
-              }`}
-              onClick={(e) => toggleDevicePopover("top", e)}
-              title="Hubungkan ke perangkat"
-              aria-label="Hubungkan ke perangkat"
-            >
-              <MonitorSpeaker size={17} />
-              {isRemoteDeviceActive && <span className="device-connect-live-dot" />}
-            </button>
-            {devicePopoverAnchor === "top" && (
-              <DeviceConnectPopover
-                anchor="top"
-                session={accountSession}
-                devices={accountDevices}
-                player={accountPlayer}
-                isLocallyPlaying={isPlaying}
-                onRefresh={() => refreshAccountDevicesAndPlayer()}
-                onTransfer={handleAccountTransferDevice}
-                onResumeHere={handleAccountResumeHere}
-                onOpenAccount={() => selectTab("profile")}
-                onClose={() => setDevicePopoverAnchor(null)}
-              />
-            )}
-          </div>
           <button
             className="topbar-circle-btn"
             style={{ position: "relative" }}
@@ -2902,7 +2263,7 @@ export default function App() {
             aria-label={`Profil ${profileName}`}
           >
             <img
-              src={resolveAccountAvatarUrl(accountSession, profileName)}
+              src={customAccountAvatarUrl ?? resolveAccountAvatarUrl(accountSession, profileName)}
               alt={profileName}
             />
           </button>
@@ -3092,21 +2453,12 @@ export default function App() {
               accountSession={accountSession}
               accountStats={accountStats}
               defaultDeviceName={defaultDeviceName}
-              accountDevices={accountDevices}
-              accountPlayer={accountPlayer}
-              isAccountSyncing={isAccountSyncing}
               onAccountLogin={handleAccountLogin}
               onAccountRegister={handleAccountRegister}
               onAccountLogout={handleAccountLogout}
-              onAccountSync={() => syncAccountLibrary(false)}
-              onAccountRefreshDevices={refreshAccountDevicesAndPlayer}
-              onAccountResumeHere={handleAccountResumeHere}
-              onAccountTransferDevice={handleAccountTransferDevice}
-              onAccountRenameDevice={handleAccountRenameDevice}
-              onAccountRevokeDevice={handleAccountRevokeDevice}
               onAccountChangePassword={handleAccountChangePassword}
               onAccountDeleteAccount={handleAccountDeleteAccount}
-              onPlayTrack={playTrack}
+              customAvatarUrl={customAccountAvatarUrl}
             />
           )}
             </>
@@ -3117,9 +2469,9 @@ export default function App() {
         {showRightDock && barTrack && (
           <RightDock
             currentTrack={barTrack}
-            queueSource={isRemoteDeviceActive ? (accountPlayer?.state?.radio_enabled ? "RADIO" : "CONTEXT") : queueSource}
-            radioSeed={isRemoteDeviceActive ? (accountPlayer?.state?.radio_seed ?? null) : radioSeed}
-            contextTitle={isRemoteDeviceActive ? (accountPlayer?.state?.radio_enabled ? null : "Perangkat Aktif") : contextTitle}
+            queueSource={queueSource}
+            radioSeed={radioSeed}
+            contextTitle={contextTitle}
             mode={rightDockMode}
             isFullLyrics={showFullLyrics}
             onToggleFullLyrics={() => setShowFullLyrics((v) => !v)}
@@ -3132,55 +2484,37 @@ export default function App() {
             onArtist={(id) => pushRoute({ kind: "artist", id })}
             onAlbum={(id) => pushRoute({ kind: "album", id })}
             onTrackArtist={() => openTrackArtist(barTrack)}
-            lyricsData={isRemoteDeviceActive ? null : lyricsData}
-            isLoadingLyrics={isRemoteDeviceActive ? false : isLoadingLyrics}
+            lyricsData={lyricsData}
+            isLoadingLyrics={isLoadingLyrics}
             positionMs={barPositionMs}
             onSeek={seekToMs}
-            artistProfile={isRemoteDeviceActive ? null : dockArtist}
-            isLoadingArtist={isRemoteDeviceActive ? false : isLoadingDockArtist}
+            artistProfile={dockArtist}
+            isLoadingArtist={isLoadingDockArtist}
             isArtistFollowed={library.followed_artists.some(
-              (a) => a.id === ((!isRemoteDeviceActive && dockArtist?.id) || barTrack.artistIds?.[0])
+              (a) => a.id === ((dockArtist?.id) || barTrack.artistIds?.[0])
             )}
             onToggleFollowArtist={toggleFollowArtist}
-            trackCredits={isRemoteDeviceActive ? null : dockCredits}
-            isLoadingCredits={isRemoteDeviceActive ? false : isLoadingDockCredits}
+            trackCredits={dockCredits}
+            isLoadingCredits={isLoadingDockCredits}
             onOpenCredits={() => {
               setCreditsModalTrack(barTrack);
-              setCreditsData(isRemoteDeviceActive ? null : dockCredits);
-              if (isRemoteDeviceActive || !dockCredits) {
+              setCreditsData(dockCredits);
+              if (!dockCredits) {
                 invoke<TrackCredits>("get_track_credits", { track: barTrack })
                   .then((res) => {
                     dockCreditsCacheRef.current[barTrack.id] = res;
-                    if (!isRemoteDeviceActive) setDockCredits(res);
+                    setDockCredits(res);
                     setCreditsData(res);
                   })
                   .catch(() => {});
               }
             }}
-            queue={isRemoteDeviceActive && accountPlayer?.state ? [accountPlayer.state.track, ...accountPlayer.state.queue] : queue}
-            queueIndex={isRemoteDeviceActive && accountPlayer?.state ? 0 : queueIndex}
+            queue={queue}
+            queueIndex={queueIndex}
             isRadioLoading={isRadioLoading}
             radioError={radioError}
-            onRefreshRadio={() => {
-              if (isRemoteDeviceActive) remoteEditRef.current({ radioSeed: barTrack }).catch((err) => showToast(String(err)));
-              else startSongRadio(barTrack);
-            }}
-            onPlayQueueIndex={(index) => {
-              if (isRemoteDeviceActive && accountPlayer?.state) {
-                const full = [accountPlayer.state.track, ...accountPlayer.state.queue];
-                const picked = full[index];
-                if (picked) {
-                  void selectRemoteTrack(picked, full.slice(index + 1), accountPlayer)
-                    .then((handled) => {
-                      // Owner vanished: play the picked track locally instead of doing nothing.
-                      if (!handled) loadAndPlayQueueIndex(full, index, 0, true);
-                    })
-                    .catch((err) => showToast(String(err)));
-                }
-                return;
-              }
-              loadAndPlayQueueIndex(queue, index, 0, true);
-            }}
+            onRefreshRadio={() => startSongRadio(barTrack)}
+            onPlayQueueIndex={(index) => loadAndPlayQueueIndex(queue, index, 0, true)}
             onRemoveQueueIndex={removeFromQueue}
             onReorderQueue={reorderQueue}
           />
@@ -3195,7 +2529,7 @@ export default function App() {
             <div
               className="bottom-player-cover"
               onClick={openBarDetails}
-              title={isRemoteDeviceActive ? "Hubungkan ke perangkat" : showRightDock && rightDockMode === "NOW_PLAYING" ? "Tutup panel Sedang Diputar" : "Buka panel Sedang Diputar"}
+              title={showRightDock && rightDockMode === "NOW_PLAYING" ? "Tutup panel Sedang Diputar" : "Buka panel Sedang Diputar"}
             >
               {barTrack.image ? (
                 <img src={barTrack.image} alt={barTrack.title} />
@@ -3207,17 +2541,15 @@ export default function App() {
               <div
                 className="bottom-player-title"
                 onClick={openBarDetails}
-                title={isRemoteDeviceActive ? "Hubungkan ke perangkat" : "Tampilkan panel Sedang Diputar"}
+                title={"Tampilkan panel Sedang Diputar"}
               >
                 {barTrack.title}
               </div>
               <div
                 className="bottom-player-artist"
-                onClick={(e) => isRemoteDeviceActive ? toggleDevicePopover("bottom", e) : openTrackArtist(barTrack)}
+                onClick={() => openTrackArtist(barTrack)}
               >
-                {isRemoteDeviceActive
-                  ? `Diputar di ${accountDevices.find((d) => d.id === accountPlayer?.deviceId)?.name || "perangkat lain"}`
-                  : barTrack.artist}
+                {barTrack.artist}
               </div>
             </div>
             <button
@@ -3237,7 +2569,7 @@ export default function App() {
           {/* Center: Transport + Progress Bar */}
           <div className="bottom-player-center">
             <div className="bottom-player-controls">
-              <button className="icon-btn bottom-bar-icon-btn" disabled={isRemoteDeviceActive} onClick={playPrevious} title="Sebelumnya" aria-label="Sebelumnya">
+              <button className="icon-btn bottom-bar-icon-btn" onClick={playPrevious} title="Sebelumnya" aria-label="Sebelumnya">
                 <SkipBack size={17} />
               </button>
               <button
@@ -3273,7 +2605,7 @@ export default function App() {
                 min={0}
                 max={maxSeekMs}
                 step={500}
-                disabled={barDurationMs <= 0 || isRemoteDeviceActive}
+                disabled={barDurationMs <= 0}
                 value={[Math.min(maxSeekMs, Math.max(0, Math.round(barPositionMs)))]}
                 onValueChange={([v]) => setScrubMs(v)}
                 onValueCommit={([v]) => {
@@ -3342,34 +2674,6 @@ export default function App() {
             >
               <Timer size={15} />
             </button>
-
-            <div className="device-connect-wrap">
-              <button
-                className={`icon-btn bottom-bar-icon-btn ${
-                  devicePopoverAnchor === "bottom" || isRemoteDeviceActive ? "active" : ""
-                }`}
-                onClick={(e) => toggleDevicePopover("bottom", e)}
-                title="Hubungkan ke perangkat"
-                aria-label="Hubungkan ke perangkat"
-              >
-                <MonitorSpeaker size={15} />
-                {isRemoteDeviceActive && <span className="device-connect-live-dot" />}
-              </button>
-              {devicePopoverAnchor === "bottom" && (
-                <DeviceConnectPopover
-                  anchor="bottom"
-                  session={accountSession}
-                  devices={accountDevices}
-                  player={accountPlayer}
-                  isLocallyPlaying={isPlaying}
-                  onRefresh={() => refreshAccountDevicesAndPlayer()}
-                  onTransfer={handleAccountTransferDevice}
-                  onResumeHere={handleAccountResumeHere}
-                  onOpenAccount={() => selectTab("profile")}
-                  onClose={() => setDevicePopoverAnchor(null)}
-                />
-              )}
-            </div>
 
             <div
               className="bottom-volume-group"

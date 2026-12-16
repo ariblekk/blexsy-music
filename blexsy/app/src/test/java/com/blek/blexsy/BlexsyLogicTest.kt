@@ -1060,7 +1060,7 @@ class BlexsyLogicTest {
     }
 
     @Test
-    fun testBlexsyAccountValidationAndHandoffRules() {
+    fun testBlexsyAccountValidationAndLibraryRules() {
         val okAuth = com.blek.blexsy.data.BlexsyAccountRules.validateAuthInput(
             " ari_blexsy ",
             "123456789012",
@@ -1098,72 +1098,6 @@ class BlexsyLogicTest {
         assertNotNull(roundTrip)
         assertEquals(validTrack.id, roundTrip.id)
         assertEquals(validTrack.title, roundTrip.title)
-
-        val rawPlayer = Json.parseToJsonElement(
-            """
-            {
-              "device_id": "dev-pc",
-              "revision": 4,
-              "updated_at": 1700000100,
-              "server_time": 1700000110,
-              "state": {
-                "track": {
-                  "id": "4cOdK2wGLETKBW3PvgPWqT",
-                  "name": "Never Gonna Give You Up",
-                  "artists": ["Rick Astley"],
-                  "duration_ms": 213000
-                },
-                "youtube_id": "dQw4w9WgXcQ",
-                "position_ms": 40000,
-                "playing": true,
-                "queue": []
-              }
-            }
-            """.trimIndent()
-        ).jsonObject
-        val parsedSnap = com.blek.blexsy.data.BlexsyAccountRules.parsePlayerSnapshot(rawPlayer)
-        assertEquals("dev-pc", parsedSnap.deviceId)
-        assertEquals(4L, parsedSnap.revision)
-        assertEquals(50_000L, com.blek.blexsy.data.BlexsyAccountRules.computeSyncedPositionMs(parsedSnap))
-
-        // Exclusive playback yield & takeover decisions
-        assertEquals(
-            com.blek.blexsy.data.RemotePlaybackAction.PAUSE_YIELD,
-            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
-                myDeviceId = "dev-phone",
-                isLocallyPlaying = true,
-                prevSnapshot = parsedSnap.copy(deviceId = "dev-phone", revision = 3L),
-                nextSnapshot = parsedSnap,
-                lastPushedRevision = 3L
-            )
-        )
-        assertEquals(
-            com.blek.blexsy.data.RemotePlaybackAction.TAKEOVER_PLAY,
-            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
-                myDeviceId = "dev-phone",
-                isLocallyPlaying = false,
-                prevSnapshot = parsedSnap,
-                nextSnapshot = parsedSnap.copy(deviceId = "dev-phone", revision = 5L),
-                lastPushedRevision = 2L
-            )
-        )
-        assertEquals(
-            com.blek.blexsy.data.RemotePlaybackAction.PAUSE_YIELD,
-            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
-                myDeviceId = "dev-phone",
-                isLocallyPlaying = true,
-                prevSnapshot = parsedSnap,
-                nextSnapshot = parsedSnap.copy(state = parsedSnap.state!!.copy(playing = false)),
-                lastPushedRevision = 4L
-            )
-        )
-        assertEquals(
-            com.blek.blexsy.data.RemotePlaybackAction.NONE,
-            com.blek.blexsy.data.BlexsyAccountRules.decideRemotePlaybackAction(
-                myDeviceId = "dev-phone", isLocallyPlaying = true,
-                prevSnapshot = parsedSnap, nextSnapshot = parsedSnap.copy(revision = 3L), lastPushedRevision = 4L
-            )
-        )
 
         // Library merge keeps local pl-* playlists while prepending cloud playlists
         val repo = com.blek.blexsy.data.LibraryRepository()
@@ -1240,7 +1174,7 @@ class BlexsyLogicTest {
         assertEquals("https://blexsy.blek.my.id/v1/avatars/u1", rules.resolveAvatarUrl(sessWithCustom, "Fallback"))
         assertTrue(rules.resolveAvatarUrl(sessWithCustom.copy(avatarUrl = null), "Fallback").contains("seed=cool-seed"))
 
-        // Stats & remote command parsing
+        // Stats parsing
         val statsJson = Json.parseToJsonElement(
             """
             {
@@ -1261,32 +1195,6 @@ class BlexsyLogicTest {
         assertEquals(1, parsedStats.topTracks.size)
         assertEquals(15, parsedStats.topTracks[0].playCount)
         assertEquals("Rick Astley", parsedStats.topArtists[0].name)
-
-        // Extended player snapshot (volume / shuffle / repeat)
-        val extPlayer = Json.parseToJsonElement(
-            """
-            {
-              "device_id": "dev-1",
-              "revision": 9,
-              "updated_at": 1700000300,
-              "server_time": 1700000305,
-              "state": {
-                "track": { "id": "dQw4w9WgXcQ", "source": "youtube", "name": "Rick Roll Live", "artists": ["Rick Astley"] },
-                "youtube_id": "dQw4w9WgXcQ",
-                "position_ms": 12000,
-                "playing": true,
-                "queue": [],
-                "volume": 0.75,
-                "shuffle": true,
-                "repeat": "context"
-              }
-            }
-            """.trimIndent()
-        ).jsonObject
-        val snap = rules.parsePlayerSnapshot(extPlayer)
-        assertEquals(0.75, snap.state?.volume)
-        assertEquals(true, snap.state?.shuffle)
-        assertEquals("context", snap.state?.repeat)
 
         // LibraryRepository merge (favorites, albums, stats) & playlist edit/reorder
         val repo = com.blek.blexsy.data.LibraryRepository()

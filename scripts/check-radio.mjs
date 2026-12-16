@@ -24,6 +24,20 @@ assert.equal(radioRetryDelay(5), 60000);
 
 // Exercise the actual App callback with deferred backend responses, not a copy.
 const app = read("../src/App.tsx");
+const commands = read("../src-tauri/src/lib.rs");
+const radioCommand = commands.slice(commands.indexOf("async fn get_radio_tracks("), commands.indexOf("async fn get_lyrics("));
+assert(radioCommand.includes("state.innertube.get_radio_tracks(&seed, continuation).await"), "Desktop radio must use InnerTube with continuation");
+assert(!radioCommand.includes("spotify"), "Radio must not use Spotify recommendations");
+const homeCommand = commands.slice(commands.indexOf("async fn get_home_feed("), commands.indexOf("async fn search_catalog("));
+assert(homeCommand.includes('sp.get_charts("id")') && homeCommand.includes("sp.get_dynamic_sections()"), "Desktop home stays on Spotify");
+assert(!homeCommand.includes("state.innertube"), "Desktop home must not switch to YouTube");
+const android = read("../blexsy/app/src/main/java/com/blek/blexsy/AndroidBlexsyAudioPlayer.kt");
+assert(android.includes("InnerTubeService.getRadioTracks(videoId, radioContinuation)"), "Android radio must use InnerTube with continuation");
+assert(!android.includes("SpotifyMetadata"), "Android radio must not search Spotify for recommendations");
+assert.equal((android.match(/radioContinuation = null/g) || []).length, 2, "Both session resets must clear continuation");
+const catalog = read("../blexsy/app/src/main/java/com/blek/blexsy/data/BlexsyApiClient.kt");
+assert(catalog.includes("SpotifyMetadata.getCharts(") && catalog.includes("SpotifyMetadata.search(q, limit = 12)"), "Android home stays on Spotify");
+assert(!catalog.includes("InnerTubeService.getHome("), "Home must not switch to YouTube recommendations");
 const start = app.indexOf("  const fetchAndAppendRadio =");
 const end = app.indexOf("\n  useEffect", start);
 function setup() {
@@ -50,6 +64,7 @@ const s = setup();
 const old = s.run(seed);
 s.radioSessionRef.current++;
 const current = s.run(fresh);
+assert.equal(s.pending[1].args.seed, fresh, "Radio must retain its session seed rather than rotate recent tracks");
 s.pending[0].resolve({ tracks: [fresh], continuation: "stale" });
 await old;
 assert.equal(s.state.queue.length, 1);
@@ -60,6 +75,7 @@ await current;
 assert.equal(s.state.queue.length, 2);
 assert.equal(s.radioContinuationRef.current, "next");
 const failed = s.run(fresh);
+assert.equal(s.pending[2].args.continuation, "next", "Refill must forward the InnerTube continuation token");
 s.pending[2].reject(new Error("offline"));
 await failed;
 assert(s.state.retry > Date.now());

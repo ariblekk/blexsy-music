@@ -7,7 +7,6 @@ import com.blek.blexsy.data.BlexsyApiClient
 import com.blek.blexsy.data.LibraryRepository
 import com.blek.blexsy.player.BlexsyAudioPlayer
 import com.blek.blexsy.player.DefaultBlexsyAudioPlayer
-import com.blek.blexsy.player.RemoteAwareBlexsyAudioPlayer
 import com.blek.blexsy.ui.BlexsyTheme
 import com.blek.blexsy.ui.HomeScreen
 import androidx.compose.runtime.remember
@@ -23,7 +22,7 @@ fun App(
     val api = remember(apiClient) { apiClient ?: BlexsyApiClient() }
     val libraryRepo = remember(library) { library ?: LibraryRepository() }
     val realPlayer = remember(audioPlayer) { audioPlayer ?: DefaultBlexsyAudioPlayer() }
-    val player = remember(realPlayer) { RemoteAwareBlexsyAudioPlayer(realPlayer) }
+    val player = realPlayer
 
     BlexsyTheme {
         val defaultUserName = stringResource(R.string.profile_default_user)

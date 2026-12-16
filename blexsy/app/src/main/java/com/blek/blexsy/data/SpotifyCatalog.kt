@@ -128,7 +128,7 @@ internal fun SpotifyPlaylistDetail.toPlaylist(): Playlist = Playlist(
     id = id,
     name = name,
     image = image,
-    tracks = tracks.map { it.toTrack() }
+    tracks = tracks.map { it.toTrack(imageFallback = image) }
 )
 
 /**

@@ -18,6 +18,7 @@ import io.ktor.client.request.post
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -130,46 +131,13 @@ data class BlexsyAccountSyncSummary(
     val latestHistoryTrack: Track? = null
 )
 
-data class BlexsyAccountPlayerState(
-    val track: Track,
-    val youtubeId: String,
-    val positionMs: Long,
-    val playing: Boolean,
-    val queue: List<Track>,
-    val volume: Double? = null,
-    val shuffle: Boolean? = null,
-    val repeat: String? = null,
-    val transport: Boolean = false,
-    val selection: Boolean = false,
-    val remoteQueue: Boolean = false,
-    val remoteRadio: Boolean = false,
-    val radioEnabled: Boolean = false,
-    val radioSeed: Track? = null
-)
-
-data class BlexsyAccountPlayerSnapshot(
-    val deviceId: String?,
-    val revision: Long,
-    val state: BlexsyAccountPlayerState?,
-    val updatedAt: Long,
-    val serverTime: Long,
-    val conflict: Boolean = false
-)
-
 data class BlexsyAccountSseEvent(
     val event: String,
-    val player: BlexsyAccountPlayerSnapshot? = null,
     val isAccountMutation: Boolean = false
 )
 
-enum class RemotePlaybackAction {
-    PAUSE_YIELD,
-    TAKEOVER_PLAY,
-    NONE
-}
-
 /**
- * Pure validation, snapshot serialization, and playback handoff helpers for the spotifree-rs
+ * Pure validation, snapshot serialization helpers for the spotifree-rs
  * account API (unit-testable without an Android runtime).
  */
 object BlexsyAccountRules {
@@ -198,7 +166,8 @@ object BlexsyAccountRules {
         username: String,
         password: String,
         deviceName: String,
-        fallbackDeviceName: String = "Blexsy Android"
+        fallbackDeviceName: String = "Blexsy Android",
+        isLogin: Boolean = false
     ): Result<Triple<String, String, String>> {
         val u = username.trim()
         if (!usernameRegex.matches(u)) {
@@ -207,9 +176,12 @@ object BlexsyAccountRules {
             )
         }
         val pwBytes = password.toByteArray(Charsets.UTF_8).size
-        if (pwBytes < 12 || pwBytes > 128) {
+        if (password.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Masukkan password."))
+        }
+        if (pwBytes > 128 || (!isLogin && pwBytes < 12)) {
             return Result.failure(
-                IllegalArgumentException("Password harus 12–128 karakter.")
+                IllegalArgumentException(if (isLogin) "Password maksimal 128 byte." else "Password harus 12–128 byte.")
             )
         }
         val rawDev = deviceName.trim().ifEmpty { fallbackDeviceName }
@@ -270,6 +242,11 @@ object BlexsyAccountRules {
             return Result.success("image/webp")
         }
         return Result.failure(IllegalArgumentException("Format avatar harus PNG, JPEG, atau WebP."))
+    }
+
+    fun isPrivateAvatarUrl(session: BlexsyAccountSession?): Boolean {
+        val url = session?.avatarUrl?.trim().orEmpty()
+        return url.isNotEmpty() && !url.startsWith("https://")
     }
 
     fun resolveAvatarUrl(session: BlexsyAccountSession?, fallbackName: String): String {
@@ -475,67 +452,6 @@ object BlexsyAccountRules {
         )
     }
 
-    fun parsePlayerSnapshot(obj: JsonObject): BlexsyAccountPlayerSnapshot {
-        val deviceId = jsonScalarString(obj["device_id"])?.takeIf { it.isNotBlank() }
-        val revision = obj["revision"]?.jsonPrimitive?.longOrNull ?: 0L
-        val updatedAt = obj["updated_at"]?.jsonPrimitive?.longOrNull ?: 0L
-        val serverTime = obj["server_time"]?.jsonPrimitive?.longOrNull ?: 0L
-
-        val stateObj = obj["state"] as? JsonObject
-        val state = stateObj?.let { st ->
-            val trackObj = st["track"] as? JsonObject ?: return@let null
-            val track = snapshotJsonToTrack(trackObj) ?: return@let null
-            val youtubeId = st["youtube_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val positionMs = st["position_ms"]?.jsonPrimitive?.longOrNull ?: 0L
-            val playing = st["playing"]?.jsonPrimitive?.booleanOrNull ?: false
-            val queue = (st["queue"] as? JsonArray)
-                ?.mapNotNull { (it as? JsonObject)?.let { qObj -> snapshotJsonToTrack(qObj) } }
-                ?: emptyList()
-            val volume = st["volume"]?.jsonPrimitive?.doubleOrNull
-            val shuffle = st["shuffle"]?.jsonPrimitive?.booleanOrNull
-            val repeat = st["repeat"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            BlexsyAccountPlayerState(
-                track = track,
-                youtubeId = youtubeId,
-                positionMs = positionMs,
-                playing = playing,
-                queue = queue,
-                volume = volume,
-                shuffle = shuffle,
-                repeat = repeat,
-                transport = st["transport"]?.jsonPrimitive?.booleanOrNull == true,
-                remoteQueue = st["remote_queue"]?.jsonPrimitive?.booleanOrNull == true,
-                remoteRadio = st["remote_radio"]?.jsonPrimitive?.booleanOrNull == true,
-                radioEnabled = st["radio_enabled"]?.jsonPrimitive?.booleanOrNull == true,
-                radioSeed = (st["radio_seed"] as? JsonObject)?.let { snapshotJsonToTrack(it) },
-                selection = st["selection"]?.jsonPrimitive?.booleanOrNull == true
-            )
-        }
-
-        return BlexsyAccountPlayerSnapshot(
-            deviceId = deviceId,
-            revision = revision,
-            state = state,
-            updatedAt = updatedAt,
-            serverTime = serverTime,
-            conflict = false
-        )
-    }
-
-    fun computeSyncedPositionMs(
-        snapshot: BlexsyAccountPlayerSnapshot?,
-        nowUnixSecs: Long = System.currentTimeMillis() / 1000L
-    ): Long {
-        val st = snapshot?.state ?: return 0L
-        var pos = maxOf(0L, st.positionMs)
-        if (st.playing && snapshot.updatedAt > 0L) {
-            val ref = if (snapshot.serverTime > 0L) snapshot.serverTime else nowUnixSecs
-            pos += maxOf(0L, ref - snapshot.updatedAt) * 1000L
-        }
-        val dur = st.track.durationMs
-        return if (dur != null && dur > 0L) minOf(pos, dur) else pos
-    }
-
     fun formatRelativeUnixTime(
         unixSecs: Long,
         nowUnixSecs: Long = System.currentTimeMillis() / 1000L
@@ -548,36 +464,6 @@ object BlexsyAccountRules {
             diff < 86400 -> "${diff / 3600} jam lalu"
             else -> "${diff / 86400} hari lalu"
         }
-    }
-
-    fun decideRemotePlaybackAction(
-        myDeviceId: String,
-        isLocallyPlaying: Boolean,
-        prevSnapshot: BlexsyAccountPlayerSnapshot?,
-        nextSnapshot: BlexsyAccountPlayerSnapshot?,
-        lastPushedRevision: Long
-    ): RemotePlaybackAction {
-        if (myDeviceId.isBlank() || nextSnapshot == null) return RemotePlaybackAction.NONE
-        if (prevSnapshot != null && nextSnapshot.revision < prevSnapshot.revision) return RemotePlaybackAction.NONE
-        if (
-            isLocallyPlaying &&
-            !nextSnapshot.deviceId.isNullOrBlank() &&
-            nextSnapshot.deviceId != myDeviceId
-        ) {
-            return RemotePlaybackAction.PAUSE_YIELD
-        }
-        if (nextSnapshot.state == null || nextSnapshot.revision <= lastPushedRevision) return RemotePlaybackAction.NONE
-        if (
-            !isLocallyPlaying &&
-            prevSnapshot != null &&
-            nextSnapshot.revision > prevSnapshot.revision &&
-            nextSnapshot.deviceId == myDeviceId &&
-            prevSnapshot.deviceId != myDeviceId &&
-            nextSnapshot.state.playing
-        ) {
-            return RemotePlaybackAction.TAKEOVER_PLAY
-        }
-        return RemotePlaybackAction.NONE
     }
 
     internal fun jsonScalarString(el: JsonElement?): String? {
@@ -598,7 +484,7 @@ object BlexsyAccountRules {
 /**
  * Local-account client for spotifree-rs (`https://blexsy.blek.my.id/v1/auth` and `/v1/me`).
  * Supports library sync (favorites, albums, playlists, history, stats), live SSE push events
- * (`GET /v1/me/events`), remote playback commands, avatar upload/seed, device management,
+ * (`GET /v1/me/events`), avatar upload/seed, device management,
  * password change, and permanent account deletion.
  */
 object BlexsyAccountManager {
@@ -626,13 +512,6 @@ object BlexsyAccountManager {
     private var initialized = false
 
     @Volatile
-    private var lastKnownRevision: Long = 0L
-
-    @Volatile
-    var lastPushedRevision: Long = 0L
-        private set
-
-    @Volatile
     private var sseJob: Job? = null
 
     private val _session = MutableStateFlow<BlexsyAccountSession?>(null)
@@ -643,9 +522,6 @@ object BlexsyAccountManager {
 
     private val _stats = MutableStateFlow<BlexsyAccountStats?>(null)
     val stats: StateFlow<BlexsyAccountStats?> = _stats.asStateFlow()
-
-    private val _remotePlayer = MutableStateFlow<BlexsyAccountPlayerSnapshot?>(null)
-    val remotePlayer: StateFlow<BlexsyAccountPlayerSnapshot?> = _remotePlayer.asStateFlow()
 
     private val _sseEvents = MutableSharedFlow<BlexsyAccountSseEvent>(extraBufferCapacity = 32)
     val sseEvents: SharedFlow<BlexsyAccountSseEvent> = _sseEvents.asSharedFlow()
@@ -691,9 +567,6 @@ object BlexsyAccountManager {
         _session.value = null
         _devices.value = emptyList()
         _stats.value = null
-        _remotePlayer.value = null
-        lastKnownRevision = 0L
-        lastPushedRevision = 0L
         lastSsePlayerRevision = null
         prefs?.edit()?.remove(KEY_ACCOUNT_SESSION)?.apply()
     }
@@ -790,21 +663,17 @@ object BlexsyAccountManager {
 
     private fun handleSsePayload(eventType: String, rawData: String) {
         val obj = parseJsonObject(rawData)
-        val playerObj = obj["player"] as? JsonObject
-        val player = playerObj?.let { BlexsyAccountRules.parsePlayerSnapshot(it) }
+        // Old clients still publish playback events; use only revision to skip library refreshes.
+        val playerRevision = (obj["player"] as? JsonObject)?.get("revision")?.jsonPrimitive?.longOrNull
         val prevRev = lastSsePlayerRevision
-        val isPlayerRevChange = player != null && prevRev != null && player.revision != prevRev
-        if (player != null && player.revision < lastKnownRevision) return
-        if (player != null) {
-            lastSsePlayerRevision = player.revision
-            lastKnownRevision = player.revision
-            _remotePlayer.value = player
+        val isPlayerRevChange = playerRevision != null && prevRev != null && playerRevision != prevRev
+        if (playerRevision != null) {
+            lastSsePlayerRevision = playerRevision
         }
         val isAccountMutation = eventType == "change" && !isPlayerRevChange
         _sseEvents.tryEmit(
             BlexsyAccountSseEvent(
                 event = eventType,
-                player = player,
                 isAccountMutation = isAccountMutation
             )
         )
@@ -818,15 +687,13 @@ object BlexsyAccountManager {
     private fun parseJsonObject(text: String): JsonObject =
         runCatching { json.parseToJsonElement(text).jsonObject }.getOrElse { buildJsonObject {} }
 
-    private fun errorMessage(status: HttpStatusCode, obj: JsonObject): String {
-        val msg = obj["error"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        return if (msg != null) "$msg (HTTP ${status.value})" else "Permintaan gagal (HTTP ${status.value})"
-    }
+    private fun errorMessage(status: HttpStatusCode, obj: JsonObject): String =
+        accountErrorMessage(status.value, obj)
 
     private suspend fun handleStatus(resp: HttpResponse): Pair<HttpStatusCode, JsonObject> {
         val text = runCatching { resp.bodyAsText() }.getOrDefault("")
         val obj = parseJsonObject(text)
-        if (resp.status == HttpStatusCode.Unauthorized) {
+        if (shouldClearAccountSession(resp.status.value, obj)) {
             clearSessionLocal()
         }
         return resp.status to obj
@@ -876,9 +743,11 @@ object BlexsyAccountManager {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
             }
-        }.getOrElse { return Result.failure(Exception("Gagal terhubung ke server akun: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
-        val (status, obj) = handleStatus(regResp)
+        val status = regResp.status
+        val obj = runCatching { parseJsonObject(regResp.bodyAsText()) }
+            .getOrElse { return Result.failure(accountConnectionError(it)) }
         if (!status.isSuccess()) {
             return Result.failure(Exception(errorMessage(status, obj)))
         }
@@ -890,7 +759,7 @@ object BlexsyAccountManager {
         password: String,
         deviceName: String
     ): Result<BlexsyAccountSession> {
-        val validated = BlexsyAccountRules.validateAuthInput(username, password, deviceName, defaultDeviceName())
+        val validated = BlexsyAccountRules.validateAuthInput(username, password, deviceName, defaultDeviceName(), isLogin = true)
             .getOrElse { return Result.failure(it) }
         val (u, p, d) = validated
 
@@ -906,11 +775,13 @@ object BlexsyAccountManager {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
             }
-        }.getOrElse { return Result.failure(Exception("Gagal terhubung ke server akun: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
-        val (status, obj) = handleStatus(loginResp)
+        val status = loginResp.status
+        val obj = runCatching { parseJsonObject(loginResp.bodyAsText()) }
+            .getOrElse { return Result.failure(accountConnectionError(it)) }
         if (!status.isSuccess()) {
-            return Result.failure(Exception(errorMessage(status, obj)))
+            return Result.failure(Exception(accountErrorMessage(status.value, obj, isLogin = true)))
         }
 
         val token = obj["token"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -1002,7 +873,7 @@ object BlexsyAccountManager {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
             }
-        }.getOrElse { return Result.failure(Exception("Gagal memperbarui profil: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
         val (status, obj) = handleStatus(resp)
         if (status == HttpStatusCode.Unauthorized) {
@@ -1027,13 +898,24 @@ object BlexsyAccountManager {
                 contentType(ContentType.parse(mime))
                 setBody(bytes)
             }
-        }.getOrElse { return Result.failure(Exception("Gagal mengunggah avatar: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
         val (status, obj) = handleStatus(resp)
         if (!status.isSuccess()) return Result.failure(Exception(errorMessage(status, obj)))
         val updated = applyMeObject(current, obj)
         saveSession(updated)
         return Result.success(updated)
+    }
+
+    suspend fun fetchAvatarBytes(): ByteArray? {
+        val current = _session.value ?: return null
+        return runCatching {
+            val resp = http.get("$ACCOUNT_BASE_URL/v1/me/avatar") {
+                header(HttpHeaders.Authorization, "Bearer ${current.token}")
+                header(HttpHeaders.UserAgent, "Blexsy/1.0 (Android)")
+            }
+            if (resp.status.isSuccess()) resp.bodyAsBytes() else null
+        }.getOrNull()
     }
 
     suspend fun deleteAvatar(): Result<BlexsyAccountSession> {
@@ -1044,7 +926,7 @@ object BlexsyAccountManager {
                 header(HttpHeaders.Authorization, "Bearer ${current.token}")
                 header(HttpHeaders.UserAgent, "Blexsy/1.0 (Android)")
             }
-        }.getOrElse { return Result.failure(Exception("Gagal menghapus avatar: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
         val (status, obj) = handleStatus(resp)
         if (!status.isSuccess()) return Result.failure(Exception(errorMessage(status, obj)))
@@ -1076,11 +958,11 @@ object BlexsyAccountManager {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
             }
-        }.getOrElse { return Result.failure(Exception("Gagal mengubah password: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
         val (status, obj) = handleStatus(resp)
         if (!status.isSuccess()) return Result.failure(Exception(errorMessage(status, obj)))
-        if (revokeOtherSessions) refreshDevicesAndPlayer()
+        if (revokeOtherSessions) refreshDevices()
         return Result.success(Unit)
     }
 
@@ -1098,7 +980,7 @@ object BlexsyAccountManager {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
             }
-        }.getOrElse { return Result.failure(Exception("Gagal menghapus akun: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
         val (status, obj) = handleStatus(resp)
         if (!status.isSuccess()) return Result.failure(Exception(errorMessage(status, obj)))
@@ -1119,7 +1001,7 @@ object BlexsyAccountManager {
                 contentType(ContentType.Application.Json)
                 setBody(buildJsonObject { put("name", clean) }.toString())
             }
-        }.getOrElse { return Result.failure(Exception("Gagal mengubah nama perangkat: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
         val (status, obj) = handleStatus(resp)
         if (!status.isSuccess()) return Result.failure(Exception(errorMessage(status, obj)))
@@ -1127,7 +1009,7 @@ object BlexsyAccountManager {
         if (deviceId == current.deviceId) {
             saveSession(current.copy(deviceName = resolved))
         }
-        refreshDevicesAndPlayer()
+        refreshDevices()
         return Result.success(resolved)
     }
 
@@ -1140,14 +1022,14 @@ object BlexsyAccountManager {
                 header(HttpHeaders.Authorization, "Bearer ${current.token}")
                 header(HttpHeaders.UserAgent, "Blexsy/1.0 (Android)")
             }
-        }.getOrElse { return Result.failure(Exception("Gagal mencabut perangkat: ${it.message}")) }
+        }.getOrElse { return Result.failure(accountConnectionError(it)) }
 
         val (status, obj) = handleStatus(resp)
         if (!status.isSuccess()) return Result.failure(Exception(errorMessage(status, obj)))
         if (deviceId == current.deviceId) {
             clearSessionLocal()
         } else {
-            refreshDevicesAndPlayer()
+            refreshDevices()
         }
         return Result.success(Unit)
     }
@@ -1368,7 +1250,7 @@ object BlexsyAccountManager {
                 cloudArtists = if (artistsOk) cloudArtists else null,
                 cloudStats = cloudStats
             )
-            refreshDevicesAndPlayer()
+            refreshDevices()
             Result.success(
                 BlexsyAccountSyncSummary(
                     playlistsCount = cloudPlaylists.size,
@@ -1384,27 +1266,7 @@ object BlexsyAccountManager {
         }
     }
 
-    suspend fun refreshPlayerOnly(): BlexsyAccountPlayerSnapshot? {
-        val current = _session.value ?: return null
-        return runCatching {
-            val plResp = http.get("$ACCOUNT_BASE_URL/v1/me/player") {
-                header(HttpHeaders.Authorization, "Bearer ${current.token}")
-                header(HttpHeaders.UserAgent, "Blexsy/1.0 (Android)")
-            }
-            val (status, obj) = handleStatus(plResp)
-            if (status.isSuccess()) {
-                val snap = BlexsyAccountRules.parsePlayerSnapshot(obj)
-                if (snap.revision < lastKnownRevision) return@runCatching _remotePlayer.value
-                lastKnownRevision = snap.revision
-                _remotePlayer.value = snap
-                snap
-            } else {
-                null
-            }
-        }.getOrNull()
-    }
-
-    suspend fun refreshDevicesAndPlayer() {
+    suspend fun refreshDevices() {
         val current = _session.value ?: return
         runCatching {
             val devResp = http.get("$ACCOUNT_BASE_URL/v1/me/devices?limit=50&offset=0") {
@@ -1428,246 +1290,6 @@ object BlexsyAccountManager {
                             .firstOrNull().orEmpty()
                     )
                 }.orEmpty()
-            }
-        }
-        refreshPlayerOnly()
-    }
-
-    suspend fun pushPlayerState(
-        track: Track,
-        youtubeId: String,
-        positionMs: Long,
-        playing: Boolean,
-        queue: List<Track>,
-        volume: Double? = null,
-        shuffle: Boolean? = null,
-        repeat: String? = null,
-        radioSeed: Track? = null
-    ): BlexsyAccountPlayerSnapshot? {
-        val current = _session.value ?: return null
-        val trackSnap = BlexsyAccountRules.trackToSnapshotJson(track) ?: return null
-        if (!BlexsyAccountRules.isYoutubeVideoId(youtubeId)) return null
-
-        val queueArray = buildJsonArray {
-            queue.asSequence()
-                .mapNotNull { BlexsyAccountRules.trackToSnapshotJson(it) }
-                .take(100)
-                .forEach { add(it) }
-        }
-
-        suspend fun putOnce(rev: Long): BlexsyAccountPlayerSnapshot? {
-            val body = buildJsonObject {
-                put("revision", rev)
-                put("state", buildJsonObject {
-                    put("track", trackSnap)
-                    put("youtube_id", youtubeId)
-                    put("position_ms", positionMs.coerceIn(0L, 86_400_000L))
-                    put("playing", playing)
-                    put("queue", queueArray)
-                    if (volume != null) put("volume", volume.coerceIn(0.0, 1.0))
-                    if (shuffle != null) put("shuffle", shuffle)
-                    if (!repeat.isNullOrBlank()) put("repeat", repeat)
-                    put("radio_enabled", radioSeed != null)
-                    radioSeed?.let { seed -> BlexsyAccountRules.trackToSnapshotJson(seed)?.let { put("radio_seed", it) } }
-                })
-            }
-            val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player") {
-                header(HttpHeaders.Authorization, "Bearer ${current.token}")
-                header(HttpHeaders.UserAgent, "Blexsy/1.0 (Android)")
-                contentType(ContentType.Application.Json)
-                setBody(body.toString())
-            }
-            val (status, obj) = handleStatus(resp)
-            if (status == HttpStatusCode.Conflict) {
-                val latest = refreshPlayerOnly()
-                return latest?.copy(conflict = true)
-            }
-            if (!status.isSuccess()) return null
-            val snap = BlexsyAccountRules.parsePlayerSnapshot(obj)
-            if (snap.revision < lastKnownRevision) return _remotePlayer.value?.copy(conflict = true)
-            lastKnownRevision = snap.revision
-            lastPushedRevision = snap.revision
-            _remotePlayer.value = snap
-            return snap
-        }
-
-        val owner = _remotePlayer.value?.deviceId
-        if (owner != null && owner != current.deviceId) return null
-        return runCatching { putOnce(lastKnownRevision) }.getOrNull()
-    }
-
-    private var ownershipRequests = 0
-    val isCheckingPlaybackOwnership: Boolean get() = ownershipRequests > 0
-
-    suspend fun remoteEdit(
-        queue: List<Track>? = null,
-        radioSeed: Track? = null
-    ) {
-        val current = _session.value ?: return
-        val snap = refreshPlayerOnly() ?: error("Tidak dapat memeriksa perangkat aktif.")
-        val target = snap.deviceId ?: return
-        if (target == current.deviceId) return
-        val body = buildJsonObject {
-            put("device_id", target)
-            put("revision", snap.revision)
-            queue?.let { list ->
-                put("queue", JsonArray(list.take(100).mapNotNull { BlexsyAccountRules.trackToSnapshotJson(it) }))
-            }
-            radioSeed?.let { BlexsyAccountRules.trackToSnapshotJson(it)?.let { snapshot -> put("radio_seed", snapshot) } }
-        }
-        val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player/remote") {
-            header(HttpHeaders.Authorization, "Bearer ${current.token}")
-            contentType(ContentType.Application.Json)
-            setBody(body.toString())
-        }
-        val (status, obj) = handleStatus(resp)
-        if (!status.isSuccess()) error("Gagal mengubah pemutaran (${status.value}).")
-        val updated = BlexsyAccountRules.parsePlayerSnapshot(obj)
-        if (updated.revision >= lastKnownRevision) {
-            lastKnownRevision = updated.revision
-            _remotePlayer.value = updated
-        }
-    }
-
-    suspend fun setRemotePlaying(snap: BlexsyAccountPlayerSnapshot, playing: Boolean) {
-        val current = _session.value ?: error("Belum masuk ke akun.")
-        suspend fun send(targetSnap: BlexsyAccountPlayerSnapshot): Pair<HttpStatusCode, JsonObject> {
-            val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player/playing") {
-                header(HttpHeaders.Authorization, "Bearer ${current.token}")
-                contentType(ContentType.Application.Json)
-                setBody(buildJsonObject {
-                    put("device_id", targetSnap.deviceId)
-                    put("revision", targetSnap.revision)
-                    put("playing", playing)
-                }.toString())
-            }
-            return handleStatus(resp)
-        }
-        var (status, obj) = send(snap)
-        if (status == HttpStatusCode.Conflict) {
-            val fresh = refreshPlayerOnly()
-            if (fresh != null && fresh.deviceId != null && fresh.deviceId != current.deviceId) {
-                val retried = send(fresh)
-                status = retried.first
-                obj = retried.second
-            } else if (fresh?.deviceId == null) {
-                // The owning device went offline and was released: nothing remote to control.
-                throw IllegalStateException("Perangkat aktif sudah offline.")
-            }
-        }
-        check(status.isSuccess()) { "Gagal mengubah pemutaran (${status.value})." }
-        val updated = BlexsyAccountRules.parsePlayerSnapshot(obj)
-        if (updated.revision >= lastKnownRevision) {
-            lastKnownRevision = updated.revision
-            _remotePlayer.value = updated
-        }
-    }
-
-    suspend fun sendSelectionIfRemote(track: Track, queue: List<Track>, upcomingOnly: Boolean = false): Boolean {
-        val current = _session.value ?: return false
-        val snap = refreshPlayerOnly() ?: error("Tidak dapat memeriksa perangkat aktif.")
-        val target = snap.deviceId ?: return false
-        if (target == current.deviceId) return false
-        val upcoming = if (upcomingOnly) {
-            queue
-        } else {
-            val idx = queue.indexOfFirst { it.id == track.id }
-            if (idx >= 0) queue.drop(idx + 1) else queue
-        }
-        val body = buildJsonObject {
-            put("device_id", target)
-            put("revision", snap.revision)
-            put("track", BlexsyAccountRules.trackToSnapshotJson(track) ?: error("Lagu tidak valid"))
-            put("queue", JsonArray(upcoming.take(100).mapNotNull(BlexsyAccountRules::trackToSnapshotJson)))
-        }
-        val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player/selection") {
-            header(HttpHeaders.Authorization, "Bearer ${current.token}")
-            contentType(ContentType.Application.Json)
-            setBody(body.toString())
-        }
-        val (status, obj) = handleStatus(resp)
-        if (status.isSuccess()) {
-            val updated = BlexsyAccountRules.parsePlayerSnapshot(obj)
-            if (updated.revision >= lastKnownRevision) {
-                lastKnownRevision = updated.revision
-                _remotePlayer.value = updated
-            }
-            return true
-        }
-        // The owning device may have gone offline between the refresh and this request.
-        // Re-read the player; if nobody owns playback any more, fall back to local playback.
-        val owner = refreshPlayerOnly()?.deviceId
-        if (owner == null || owner == current.deviceId) return false
-        throw IllegalStateException("Gagal mengirim lagu ke perangkat aktif (${status.value}).")
-    }
-
-    suspend fun ensurePlaybackOwnership(): Result<Unit> {
-        val current = _session.value ?: return Result.success(Unit)
-        ownershipRequests++
-        return try {
-            runCatching {
-                val snap = refreshPlayerOnly() ?: error("Tidak dapat memeriksa perangkat aktif. Coba lagi.")
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                check(snap.deviceId == null || snap.deviceId == current.deviceId) { "Pilih perangkat lewat Hubungkan ke perangkat." }
-                if (snap.deviceId == null) {
-                    val transferred = transferPlayback(current.deviceId).getOrThrow()
-                    check(transferred.deviceId == current.deviceId && !transferred.conflict) {
-                        "Gagal mengambil alih pemutaran. Coba lagi."
-                    }
-                }
-                check(_session.value?.deviceId == current.deviceId && _remotePlayer.value?.deviceId == current.deviceId) {
-                    "Pemutaran sudah berpindah perangkat. Coba lagi."
-                }
-            }
-        } finally {
-            ownershipRequests--
-        }
-    }
-
-    suspend fun transferPlayback(targetDeviceId: String): Result<BlexsyAccountPlayerSnapshot> {
-        val current = _session.value
-            ?: return Result.failure(Exception("Belum masuk ke akun."))
-        return runCatching {
-            val body = buildJsonObject {
-                put("revision", lastKnownRevision)
-                put("device_id", targetDeviceId)
-            }
-            val resp = http.put("$ACCOUNT_BASE_URL/v1/me/player/device") {
-                header(HttpHeaders.Authorization, "Bearer ${current.token}")
-                header(HttpHeaders.UserAgent, "Blexsy/1.0 (Android)")
-                contentType(ContentType.Application.Json)
-                setBody(body.toString())
-            }
-            val (status, obj) = handleStatus(resp)
-            if (status == HttpStatusCode.Conflict) {
-                refreshPlayerOnly()
-                val latestRev = lastKnownRevision
-                val retryResp = http.put("$ACCOUNT_BASE_URL/v1/me/player/device") {
-                    header(HttpHeaders.Authorization, "Bearer ${current.token}")
-                    header(HttpHeaders.UserAgent, "Blexsy/1.0 (Android)")
-                    contentType(ContentType.Application.Json)
-                    setBody(buildJsonObject {
-                        put("revision", latestRev)
-                        put("device_id", targetDeviceId)
-                    }.toString())
-                }
-                val (retryStatus, retryObj) = handleStatus(retryResp)
-                if (!retryStatus.isSuccess()) error(errorMessage(retryStatus, retryObj))
-                val snap = BlexsyAccountRules.parsePlayerSnapshot(retryObj)
-                check(snap.revision >= lastKnownRevision && snap.deviceId == targetDeviceId) { "Ownership berubah. Coba lagi." }
-                lastKnownRevision = snap.revision
-                lastPushedRevision = snap.revision
-                _remotePlayer.value = snap
-                snap
-            } else if (!status.isSuccess()) {
-                error(errorMessage(status, obj))
-            } else {
-                val snap = BlexsyAccountRules.parsePlayerSnapshot(obj)
-                check(snap.revision >= lastKnownRevision && snap.deviceId == targetDeviceId) { "Ownership berubah. Coba lagi." }
-                lastKnownRevision = snap.revision
-                lastPushedRevision = snap.revision
-                _remotePlayer.value = snap
-                snap
             }
         }
     }

@@ -158,7 +158,7 @@ class SpotifyCatalogTest {
         val detail = SpotifyPlaylistDetail(
             id = "p1",
             name = "Lofi",
-            image = "pl",
+            image = "https://example.com/playlist.jpg",
             totalTracks = 205,
             tracks = listOf(track().copy(image = null))
         ).toPlaylist()
@@ -167,7 +167,7 @@ class SpotifyCatalogTest {
         assertEquals("Lofi", detail.name)
         assertEquals("Rick Astley", detail.tracks.single().artist)
         // Playlist items carry no own artwork, so the playlist cover is the fallback.
-        assertEquals("pl", detail.tracks.single().image)
+        assertEquals("https://example.com/playlist.jpg", detail.tracks.single().image)
         assertNull(detail.tracks.single().youtubeId)
     }
 

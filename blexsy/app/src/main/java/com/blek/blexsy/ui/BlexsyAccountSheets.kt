@@ -22,15 +22,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.blek.blexsy.data.BlexsyAccountDevice
 import com.blek.blexsy.data.BlexsyAccountManager
-import com.blek.blexsy.data.BlexsyAccountPlayerSnapshot
-import com.blek.blexsy.data.BlexsyAccountRules
 import com.blek.blexsy.data.BlexsyAccountSession
 import com.blek.blexsy.data.LibraryRepository
 import kotlinx.coroutines.launch
 
-val LocalOpenDeviceConnect = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -45,7 +41,7 @@ fun BlexsyAuthBottomSheet(
     var username by remember { mutableStateOf("") }
     var displayName by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var deviceName by remember { mutableStateOf(BlexsyAccountManager.defaultDeviceName()) }
+    val deviceName = remember { BlexsyAccountManager.defaultDeviceName() }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -81,7 +77,7 @@ fun BlexsyAuthBottomSheet(
                 color = BlexsyColors.TextPrimary
             )
             Text(
-                text = "Sinkronkan playlist, lagu disukai, artis favorit, riwayat, & pindah perangkat.",
+                text = "Sinkronkan playlist, lagu disukai, artis favorit, riwayat,.",
                 style = BlexsyTypography.Caption,
                 color = BlexsyColors.TextSecondary
             )
@@ -144,35 +140,27 @@ fun BlexsyAuthBottomSheet(
             OutlinedTextField(
                 value = password,
                 onValueChange = { if (it.length <= 128) password = it },
-                label = { Text("Password (min 12 karakter)") },
-                placeholder = { Text("Minimal 12 karakter", color = BlexsyColors.TextTertiary) },
+                label = { Text(if (isRegisterMode) "Password (min 12 byte)" else "Password") },
+                placeholder = { Text(if (isRegisterMode) "Minimal 12 byte" else "Masukkan password", color = BlexsyColors.TextTertiary) },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 colors = fieldColors,
                 shape = RoundedCornerShape(12.dp),
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Password,
-                    imeAction = ImeAction.Next
+                    imeAction = ImeAction.Done
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
 
-            OutlinedTextField(
-                value = deviceName,
-                onValueChange = { if (it.length <= 80) deviceName = it },
-                label = { Text("Nama Perangkat") },
-                singleLine = true,
-                colors = fieldColors,
-                shape = RoundedCornerShape(12.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            if (!errorMessage.isNullOrBlank()) {
-                Text(
-                    text = errorMessage!!,
-                    style = BlexsyTypography.Caption,
-                    color = BlexsyColors.Danger
+            errorMessage?.let { message ->
+                BlexsyAlertDialog(
+                    onDismissRequest = { errorMessage = null },
+                    title = if (isRegisterMode) "Belum bisa membuat akun" else "Belum bisa masuk",
+                    message = message,
+                    confirmButton = {
+                        TextButton(onClick = { errorMessage = null }) { Text("Mengerti") }
+                    }
                 )
             }
 
@@ -218,484 +206,5 @@ fun BlexsyAuthBottomSheet(
                 modifier = Modifier.fillMaxWidth()
             )
         }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun DeviceConnectBottomSheet(
-    onDismiss: () -> Unit,
-    onResumeRemotePlayback: (BlexsyAccountPlayerSnapshot) -> Unit,
-    onTransferredAway: () -> Unit,
-    onOpenAuth: () -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    val session by BlexsyAccountManager.session.collectAsState()
-    val devices by BlexsyAccountManager.devices.collectAsState()
-    val remotePlayer by BlexsyAccountManager.remotePlayer.collectAsState()
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var renamingDevice by remember { mutableStateOf<BlexsyAccountDevice?>(null) }
-    var renameDraft by remember { mutableStateOf("") }
-    var deletingDevice by remember { mutableStateOf<BlexsyAccountDevice?>(null) }
-    var menuDeviceId by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(session?.token) {
-        if (session != null) {
-            BlexsyAccountManager.refreshDevicesAndPlayer()
-        }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = BlexsyColors.SurfaceContainer,
-        contentColor = BlexsyColors.TextPrimary
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Hubungkan ke perangkat",
-                    style = BlexsyTypography.Title.copy(fontWeight = FontWeight.Bold),
-                    color = BlexsyColors.TextPrimary
-                )
-                if (session != null) {
-                    IconButton(
-                        onClick = { scope.launch { BlexsyAccountManager.refreshDevicesAndPlayer() } },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = IcRefresh,
-                            contentDescription = "Segarkan perangkat",
-                            tint = BlexsyColors.TextSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-
-            val active = session
-            if (active == null) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(BlexsyColors.SurfaceContainerHigh)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        imageVector = IcMonitorSpeaker,
-                        contentDescription = null,
-                        tint = BlexsyColors.Primary,
-                        modifier = Modifier.size(30.dp)
-                    )
-                    Text(
-                        text = "Masuk ke Akun Blexsy untuk memindahkan pemutaran antar Android & Desktop secara real-time.",
-                        style = BlexsyTypography.Caption,
-                        color = BlexsyColors.TextSecondary
-                    )
-                    BlexsyButton(
-                        text = "Masuk ke Akun Blexsy",
-                        onClick = {
-                            onDismiss()
-                            onOpenAuth()
-                        },
-                        size = ButtonSize.Sm,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            } else {
-                val selfDevice = devices.firstOrNull { it.id == active.deviceId }
-                val selfName = selfDevice?.name ?: active.deviceName
-                val remoteSnap = remotePlayer
-                val remoteState = remoteSnap?.state
-                val activeOwnerId = remoteSnap?.deviceId
-                val isOtherActive = remoteState != null &&
-                    !activeOwnerId.isNullOrBlank() &&
-                    activeOwnerId != active.deviceId
-                val activeOtherDeviceName = if (isOtherActive) {
-                    devices.firstOrNull { it.id == activeOwnerId }?.name ?: "Perangkat lain"
-                } else null
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 80.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            if (!isOtherActive) BlexsyColors.Primary.copy(alpha = 0.12f)
-                            else BlexsyColors.SurfaceContainerHigh
-                        )
-                        .border(
-                            1.dp,
-                            if (!isOtherActive) BlexsyColors.Primary.copy(alpha = 0.35f)
-                            else BlexsyColors.Border,
-                            RoundedCornerShape(12.dp)
-                        )
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(
-                                    if (!isOtherActive) BlexsyColors.Primary.copy(alpha = 0.18f)
-                                    else BlexsyColors.SurfaceContainerHighest
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = IcSmartphone,
-                                contentDescription = null,
-                                tint = if (!isOtherActive) BlexsyColors.Primary else BlexsyColors.TextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Perangkat saat ini",
-                                style = BlexsyTypography.Caption.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
-                                color = if (!isOtherActive) BlexsyColors.Primary else BlexsyColors.TextSecondary
-                            )
-                            Text(
-                                text = selfName,
-                                style = BlexsyTypography.Body.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-                                color = BlexsyColors.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!isOtherActive) {
-                                Text(
-                                    text = "Aktif di perangkat ini",
-                                    style = BlexsyTypography.Caption.copy(fontSize = 11.sp),
-                                    color = BlexsyColors.Primary
-                                )
-                            }
-                        }
-                        if (selfDevice != null) {
-                            Box {
-                                IconButton(
-                                    onClick = { menuDeviceId = selfDevice.id },
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = IcDotsThreeVertical,
-                                        contentDescription = "Opsi perangkat",
-                                        tint = BlexsyColors.TextSecondary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = menuDeviceId == selfDevice.id,
-                                    onDismissRequest = { menuDeviceId = null },
-                                    containerColor = BlexsyColors.SurfaceContainerHigh
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("Ubah nama", color = BlexsyColors.TextPrimary) },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = IcPencilSimple,
-                                                contentDescription = null,
-                                                tint = BlexsyColors.TextSecondary,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            menuDeviceId = null
-                                            renamingDevice = selfDevice
-                                            renameDraft = selfDevice.name
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (isOtherActive) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Diputar di $activeOtherDeviceName • ${remoteState.track.displayTitle}",
-                                style = BlexsyTypography.Caption.copy(fontSize = 11.sp),
-                                color = BlexsyColors.TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            BlexsyButton(
-                                text = "Putar di sini",
-                                onClick = {
-                                    scope.launch {
-                                        BlexsyAccountManager.transferPlayback(active.deviceId)
-                                            .onSuccess { snap ->
-                                                onResumeRemotePlayback(snap)
-                                                onDismiss()
-                                            }
-                                            .onFailure { feedback = it.message }
-                                    }
-                                },
-                                size = ButtonSize.Sm
-                            )
-                        }
-                    }
-                }
-
-                Text(
-                    text = "PERANGKAT LAIN",
-                    style = BlexsyTypography.Caption.copy(
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp
-                    ),
-                    color = BlexsyColors.TextTertiary,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-
-                val otherDevices = devices.filter { it.id != active.deviceId }
-                if (otherDevices.isEmpty()) {
-                    Text(
-                        text = "Buka Blexsy di perangkat lain dengan akun yang sama untuk memindahkan pemutaran.",
-                        style = BlexsyTypography.Caption,
-                        color = BlexsyColors.TextSecondary
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 260.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        otherDevices.forEach { dev ->
-                            val isDevicePlaying = isOtherActive && dev.id == activeOwnerId
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 80.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(
-                                        if (isDevicePlaying) BlexsyColors.Primary.copy(alpha = 0.12f)
-                                        else BlexsyColors.SurfaceContainerHigh
-                                    )
-                                    .then(
-                                        if (isDevicePlaying) {
-                                            Modifier.border(
-                                                1.dp,
-                                                BlexsyColors.Primary.copy(alpha = 0.35f),
-                                                RoundedCornerShape(12.dp)
-                                            )
-                                        } else Modifier
-                                    )
-                                    .clickable(enabled = !isDevicePlaying) {
-                                        scope.launch {
-                                            BlexsyAccountManager.transferPlayback(dev.id)
-                                                .onSuccess {
-                                                    onTransferredAway()
-                                                    onDismiss()
-                                                }
-                                                .onFailure { feedback = it.message }
-                                        }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(
-                                            if (isDevicePlaying) BlexsyColors.Primary.copy(alpha = 0.18f)
-                                            else BlexsyColors.SurfaceContainerHighest
-                                        ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = if (dev.isMobile) IcSmartphone else IcMonitorSpeaker,
-                                        contentDescription = null,
-                                        tint = if (dev.online || isDevicePlaying) BlexsyColors.Primary else BlexsyColors.TextSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = dev.name,
-                                        style = BlexsyTypography.Body.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-                                        color = BlexsyColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = when {
-                                            isDevicePlaying -> "Sedang memutar • ${remoteState.track.displayTitle}"
-                                            dev.online -> "Online"
-                                            else -> BlexsyAccountRules.formatRelativeUnixTime(dev.lastSeen)
-                                        },
-                                        style = BlexsyTypography.Caption.copy(fontSize = 11.sp),
-                                        color = if (dev.online || isDevicePlaying) BlexsyColors.Primary else BlexsyColors.TextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Box {
-                                    IconButton(
-                                        onClick = { menuDeviceId = dev.id },
-                                        modifier = Modifier.size(48.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = IcDotsThreeVertical,
-                                            contentDescription = "Opsi perangkat",
-                                            tint = BlexsyColors.TextSecondary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                    DropdownMenu(
-                                        expanded = menuDeviceId == dev.id,
-                                        onDismissRequest = { menuDeviceId = null },
-                                        containerColor = BlexsyColors.SurfaceContainerHigh
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text("Ubah nama", color = BlexsyColors.TextPrimary) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = IcPencilSimple,
-                                                    contentDescription = null,
-                                                    tint = BlexsyColors.TextSecondary,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            },
-                                            onClick = {
-                                                menuDeviceId = null
-                                                renamingDevice = dev
-                                                renameDraft = dev.name
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Hapus perangkat", color = BlexsyColors.Danger) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = IcTrashOutline,
-                                                    contentDescription = null,
-                                                    tint = BlexsyColors.Danger,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            },
-                                            onClick = {
-                                                menuDeviceId = null
-                                                deletingDevice = dev
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!feedback.isNullOrBlank()) {
-                    Text(
-                        text = feedback!!,
-                        style = BlexsyTypography.Caption,
-                        color = BlexsyColors.Danger
-                    )
-                }
-            }
-        }
-    }
-
-    val devToRename = renamingDevice
-    if (devToRename != null) {
-        AlertDialog(
-            onDismissRequest = { renamingDevice = null },
-            title = { Text("Ubah Nama Perangkat", style = BlexsyTypography.SectionTitle) },
-            text = {
-                OutlinedTextField(
-                    value = renameDraft,
-                    onValueChange = { if (it.length <= 80) renameDraft = it },
-                    label = { Text("Nama Perangkat") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                BlexsyButton(
-                    text = "Simpan",
-                    onClick = {
-                        val target = devToRename
-                        val nextName = renameDraft
-                        renamingDevice = null
-                        scope.launch {
-                            BlexsyAccountManager.renameDevice(target.id, nextName)
-                                .onFailure { feedback = it.message }
-                        }
-                    },
-                    size = ButtonSize.Sm
-                )
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingDevice = null }) {
-                    Text("Batal", color = BlexsyColors.TextSecondary)
-                }
-            },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            shape = RoundedCornerShape(14.dp)
-        )
-    }
-
-    val devToDelete = deletingDevice
-    if (devToDelete != null) {
-        AlertDialog(
-            onDismissRequest = { deletingDevice = null },
-            title = { Text("Hapus Perangkat?", style = BlexsyTypography.SectionTitle) },
-            text = {
-                Text(
-                    text = "Sesi \"${devToDelete.name}\" akan dicabut dan perangkat tersebut harus masuk kembali ke Akun Blexsy.",
-                    style = BlexsyTypography.Body,
-                    color = BlexsyColors.TextSecondary
-                )
-            },
-            confirmButton = {
-                BlexsyButton(
-                    text = "Hapus",
-                    variant = ButtonVariant.Danger,
-                    onClick = {
-                        val target = devToDelete
-                        deletingDevice = null
-                        scope.launch {
-                            BlexsyAccountManager.revokeDevice(target.id)
-                                .onFailure { feedback = it.message }
-                        }
-                    },
-                    size = ButtonSize.Sm
-                )
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingDevice = null }) {
-                    Text("Batal", color = BlexsyColors.TextSecondary)
-                }
-            },
-            containerColor = BlexsyColors.SurfaceContainerHigh,
-            shape = RoundedCornerShape(14.dp)
-        )
     }
 }

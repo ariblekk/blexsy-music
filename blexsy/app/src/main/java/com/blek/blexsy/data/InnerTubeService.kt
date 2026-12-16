@@ -227,7 +227,7 @@ object InnerTubeService {
                     topMatch
                 } else {
                     track.youtubeId?.takeIf { it.isNotBlank() && it.length == 11 }
-                        ?: track.id.takeIf { it.length == 11 && !it.contains("-") }
+                        ?: track.id.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
                 }
             }
         }
@@ -248,7 +248,7 @@ object InnerTubeService {
         val cacheKey = "${track.displayTitle}|${track.artist}".lowercase()
         return videoIdCache[cacheKey]
             ?: track.youtubeId?.takeIf { it.isNotBlank() && it.length == 11 }
-            ?: track.id.takeIf { it.length == 11 && !it.contains("-") }
+            ?: track.id.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
     }
 
     /**

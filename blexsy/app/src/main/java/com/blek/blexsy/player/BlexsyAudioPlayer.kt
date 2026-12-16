@@ -33,7 +33,7 @@ interface BlexsyAudioPlayer {
     fun play(track: Track, newQueue: List<Track>, contextTitle: String?) {
         play(track, newQueue)
     }
-    /** Play starting at a position, used by device handoff so audio does not start from 0:00. */
+    /** Play local queue starting at the requested position. */
     fun play(track: Track, newQueue: List<Track>, contextTitle: String?, startPositionMs: Long) {
         play(track, newQueue, contextTitle)
     }
@@ -44,8 +44,6 @@ interface BlexsyAudioPlayer {
         }
     }
     fun startRadio(seed: Track) {}
-    /** Continue an existing radio queue after a handoff without restarting the track. */
-    fun adoptRadio(seed: Track) {}
     fun appendToQueue(tracks: List<Track>) {}
     fun addToQueue(track: Track, isNext: Boolean = false) {}
     fun clearUserQueue() {}

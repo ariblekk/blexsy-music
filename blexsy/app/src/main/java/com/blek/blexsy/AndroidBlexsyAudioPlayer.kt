@@ -26,7 +26,6 @@ import androidx.media3.session.MediaSession
 import com.blek.blexsy.data.ApiException
 import com.blek.blexsy.data.AudioCacheManager
 import com.blek.blexsy.data.BlexsyApiClient
-import com.blek.blexsy.data.BlexsyAccountManager
 import com.blek.blexsy.data.InnerTubeService
 import com.blek.blexsy.data.LibraryRepository
 import com.blek.blexsy.eq.BlexsyEqualizer
@@ -41,8 +40,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -196,11 +193,11 @@ class AndroidBlexsyAudioPlayer(
     // session invalidates in-flight refills so a late response can never be
     // appended to a queue the user has already replaced.
     private var radioSeed: Track? = null
+    private var radioContinuation: String? = null
     private var radioSessionId: Long = 0L
     private var radioRetryJob: Job? = null
     private var radioRetryAttempt = 0
     private var nextRadioRetryAtMs = 0L
-    private var radioContinuation: String? = null
     private val isFetchingRadio = AtomicBoolean(false)
     private val seenRadioTrackIds = LinkedHashSet<String>()
 
@@ -215,26 +212,8 @@ class AndroidBlexsyAudioPlayer(
     private val _repeatMode = MutableStateFlow(PlaybackRepeatMode.ALL)
     override val repeatMode: StateFlow<PlaybackRepeatMode> = _repeatMode.asStateFlow()
 
-    private var playbackStartJob: Job? = null
-    private var ownershipEventsJob: Job? = null
-
-    private fun startOwnedAudio() {
-        playbackStartJob?.cancel()
-        exoPlayer.pause()
-        _isPlaying.value = false
-        playbackStartJob = scope.launch {
-            try {
-                BlexsyAccountManager.ensurePlaybackOwnership().getOrThrow()
-                currentCoroutineContext().ensureActive()
-                exoPlayer.play()
-                _isPlaying.value = true
-            } catch (err: Exception) {
-                currentCoroutineContext().ensureActive()
-                exoPlayer.pause()
-                _isPlaying.value = false
-                android.widget.Toast.makeText(appContext, err.message ?: "Gagal memulai pemutaran", android.widget.Toast.LENGTH_SHORT).show()
-            }
-        }
+    private fun startAudio() {
+        exoPlayer.play()
     }
 
     private var tickerJob: Job? = null
@@ -382,21 +361,6 @@ class AndroidBlexsyAudioPlayer(
         // ExoPlayer instead of manually restarting the first item.
         exoPlayer.repeatMode = Player.REPEAT_MODE_ALL
 
-        ownershipEventsJob = scope.launch {
-            BlexsyAccountManager.sseEvents.collect { event ->
-                val snap = event.player
-                val deviceId = BlexsyAccountManager.session.value?.deviceId
-                // Only yield to a device that is really producing audio. A device that merely
-                // still owns a paused/dead session must not stop this one — that is what made
-                // playback pause on its own after a stale or paused owner.
-                if (deviceId != null && !snap?.deviceId.isNullOrBlank() && snap.deviceId != deviceId &&
-                    snap.state?.playing == true &&
-                    snap.revision >= (BlexsyAccountManager.remotePlayer.value?.revision ?: 0L)) {
-                    if (BlexsyAccountManager.isCheckingPlaybackOwnership) exoPlayer.pause() else pause()
-                }
-            }
-        }
-
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
@@ -525,7 +489,6 @@ class AndroidBlexsyAudioPlayer(
         }
         val startIndex = queue.indexOfFirst { it.id == startTrack.id }.coerceAtLeast(0)
         try {
-            playbackStartJob?.cancel()
             exoPlayer.pause()
             _isPlaying.value = false
             BlexsyMediaService.sharedPlayer = this
@@ -534,7 +497,7 @@ class AndroidBlexsyAudioPlayer(
             exoPlayer.setMediaItems(queue.map(::toMediaItem), startIndex, startPositionMs.coerceAtLeast(0L))
             exoPlayer.prepare()
             if (playWhenReady) {
-                startOwnedAudio()
+                startAudio()
             } else {
                 exoPlayer.pause()
                 _isPlaying.value = false
@@ -546,9 +509,9 @@ class AndroidBlexsyAudioPlayer(
 
     private fun beginContextSession() {
         radioSessionId++
+        radioContinuation = null
         radioRetryJob?.cancel()
         radioSeed = null
-        radioContinuation = null
         seenRadioTrackIds.clear()
         radioRetryAttempt = 0
         nextRadioRetryAtMs = 0L
@@ -557,9 +520,9 @@ class AndroidBlexsyAudioPlayer(
 
     private fun beginRadioSession(seed: Track) {
         radioSessionId++
+        radioContinuation = null
         radioRetryJob?.cancel()
         radioSeed = seed
-        radioContinuation = null
         seenRadioTrackIds.clear()
         seenRadioTrackIds.add(seed.id)
         seed.youtubeId?.let(seenRadioTrackIds::add)
@@ -633,17 +596,7 @@ class AndroidBlexsyAudioPlayer(
     }
 
     override fun play(track: Track, newQueue: List<Track>, contextTitle: String?, startPositionMs: Long) {
-        playbackStartJob?.cancel()
-        playbackStartJob = scope.launch {
-            try {
-                if (!BlexsyAccountManager.sendSelectionIfRemote(track, newQueue)) {
-                    playSelectedHere(track, newQueue, contextTitle, startPositionMs)
-                }
-            } catch (err: Exception) {
-                currentCoroutineContext().ensureActive()
-                android.widget.Toast.makeText(appContext, err.message ?: "Gagal memutar lagu", android.widget.Toast.LENGTH_SHORT).show()
-            }
-        }
+        playSelectedHere(track, newQueue, contextTitle, startPositionMs)
     }
 
     private fun playSelectedHere(
@@ -698,8 +651,6 @@ class AndroidBlexsyAudioPlayer(
     }
 
     override fun pause() {
-        playbackStartJob?.cancel()
-        playbackStartJob = null
         exoPlayer.pause()
         _isPlaying.value = false
         // ponytail: save on pause/seek/track change only; add periodic flush if process kill during active playback is common
@@ -736,7 +687,7 @@ class AndroidBlexsyAudioPlayer(
         if (exoPlayer.playbackState == Player.STATE_ENDED) {
             exoPlayer.seekToDefaultPosition()
         }
-        startOwnedAudio()
+        startAudio()
         maybeAutoFillRadio()
     }
 
@@ -818,7 +769,7 @@ class AndroidBlexsyAudioPlayer(
         exoPlayer.pause()
         exoPlayer.seekToDefaultPosition(nextIndex)
         _positionMs.value = 0L
-        startOwnedAudio()
+        startAudio()
         maybeAutoFillRadio()
     }
 
@@ -839,7 +790,7 @@ class AndroidBlexsyAudioPlayer(
             exoPlayer.pause()
             exoPlayer.seekToDefaultPosition(exoPlayer.currentMediaItemIndex - 1)
             _positionMs.value = 0L
-            startOwnedAudio()
+            startAudio()
         } else {
             seekTo(0L)
         }
@@ -880,7 +831,7 @@ class AndroidBlexsyAudioPlayer(
         if (plan != null && plan.isPureSeek && plan.newTargetIndex in 0 until exoPlayer.mediaItemCount) {
             exoPlayer.pause()
             exoPlayer.seekTo(plan.newTargetIndex, 0L)
-            startOwnedAudio()
+            startAudio()
             resetSpinTracking()
             _currentTrack.value = target
             _positionMs.value = 0L
@@ -1103,26 +1054,19 @@ class AndroidBlexsyAudioPlayer(
             val current = _queue.value
             val remaining = current.size - (exoPlayer.currentMediaItemIndex.coerceAtLeast(0) + 1)
             val slotsNeeded = (target - remaining).coerceAtLeast(0)
-            if (slotsNeeded <= 0 && radioContinuation != null) return
+            if (slotsNeeded <= 0) return
 
-            val videoId = seed.youtubeId?.takeIf { it.isNotBlank() && it.length == 11 }
-                ?: seed.id.takeIf { it.length == 11 && !it.contains("-") }
-                ?: run {
-                    val searchResults = InnerTubeService.searchTracks("${seed.displayTitle} ${seed.artist}", limit = 1)
-                    searchResults.firstOrNull()?.youtubeId ?: searchResults.firstOrNull()?.id
-                }
-
+            val videoId = InnerTubeService.cachedVideoIdFor(seed)
+                ?: InnerTubeService.searchTracks("${seed.displayTitle} ${seed.artist}", limit = 1)
+                    .firstOrNull()?.let { it.youtubeId ?: it.id }
             if (!isCurrentRadioSession(seed, sessionId)) return
             if (videoId == null) {
                 scheduleRadioRetry("Radio track not found.")
                 return
             }
-
-            val (recommendations, nextContinuation) = InnerTubeService.getRadioTracks(videoId, radioContinuation)
+            val (recommendations, continuation) = InnerTubeService.getRadioTracks(videoId, radioContinuation)
             if (!isCurrentRadioSession(seed, sessionId)) return
-            if (recommendations.isNotEmpty() || nextContinuation != null) {
-                radioContinuation = nextContinuation
-            }
+            if (recommendations.isNotEmpty() || continuation != null) radioContinuation = continuation
 
             val toAdd = QueuePolicy.uniqueRadioTracks(_queue.value, recommendations, seenRadioTrackIds)
 
@@ -1146,12 +1090,6 @@ class AndroidBlexsyAudioPlayer(
             isFetchingRadio.set(false)
             if (sessionId != radioSessionId) maybeAutoFillRadio()
         }
-    }
-
-    override fun adoptRadio(seed: Track) {
-        _queueSource.value = QueueSource.RADIO
-        radioSeed = seed
-        maybeAutoFillRadio()
     }
 
     override fun startRadio(seed: Track) {
@@ -1257,7 +1195,7 @@ class AndroidBlexsyAudioPlayer(
                             withContext(Dispatchers.Main) {
                                 if (_repeatMode.value == PlaybackRepeatMode.ONE) {
                                     seekTo(0L)
-                                    startOwnedAudio()
+                                    startAudio()
                                 } else {
                                     next()
                                 }
@@ -1299,7 +1237,7 @@ class AndroidBlexsyAudioPlayer(
                                 BlexsyEqualizer.audioProcessor.resetAudibleTime()
                                 if (_repeatMode.value == PlaybackRepeatMode.ONE) {
                                     seekTo(0L)
-                                    startOwnedAudio()
+                                    startAudio()
                                 } else {
                                     next()
                                 }
@@ -1333,8 +1271,6 @@ class AndroidBlexsyAudioPlayer(
             savePosition(exoPlayer.currentPosition)
         }
         tickerJob?.cancel()
-        playbackStartJob?.cancel()
-        ownershipEventsJob?.cancel()
         beginContextSession()
         mediaSession.release()
         exoPlayer.release()

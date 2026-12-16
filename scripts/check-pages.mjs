@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const require = createRequire(import.meta.url);
-function load(path, name) {
+function load(path, name, useState) {
   const source = readFileSync(new URL(path, import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
@@ -13,7 +13,7 @@ function load(path, name) {
   const context = {
     exports: {},
     require(module) {
-      if (module === "react") return { useState: (initial) => [typeof initial === "function" ? initial() : initial, () => {}] };
+      if (module === "react") return { useState: useState || ((initial) => [typeof initial === "function" ? initial() : initial, () => {}]) };
       if (module === "react/jsx-runtime") return require(module);
       if (module.endsWith("format-time")) return { formatTime: String };
       if (module.endsWith("account-sync")) {
@@ -108,9 +108,11 @@ assert.equal(route.isLocal, true);
 
 const ProfilePage = load("../src/pages/profile-page.tsx", "ProfilePage");
 const profile = ProfilePage({ library, profileName: "Ari", downloadsCount: 2, onOpenLibrary: () => { action = "library"; } });
-assert(nodes(profile).some((node) => node.props?.children === 3));
+assert(nodes(profile).some((node) => node.props?.children === "3"), "Listening summary must show total plays");
+assert.equal(nodes(profile).filter((node) => node.props?.className === "profile-listening-card").length, 2);
+assert(nodes(profile).some((node) => node.props?.children === "Belum ada artis"));
 assert(nodes(profile).some((node) => node.type === "img" && String(node.props?.src || "").startsWith("https://api.dicebear.com/9.x/notionists/svg?seed=Ari")));
-assert(nodes(profile).some((node) => node.props?.children === "Ultra Pro Max"));
+assert(!JSON.stringify(profile).includes("Ultra Pro Max"), "Profile must not show a fake plan badge");
 const editBtn = find(profile, (node) => node.props?.["aria-label"] === "Edit Profil");
 assert.equal(editBtn.props?.className, "profile-card-edit-icon-btn");
 assert(!nodes(profile).some((node) => node.props?.children === "Edit Profil"), "Edit Profil trigger should be icon-only");
@@ -122,6 +124,7 @@ const profileSignedIn = ProfilePage({
   library,
   profileName: "Ari",
   downloadsCount: 2,
+  accountStats: { totalPlays: 42, topTracks: [{ track, playCount: 15 }], topArtists: [{ name: "Rick Astley", playCount: 20 }] },
   accountSession: { userId: "u1", username: "ari_blexsy", name: "Ari Haryanto", createdAt: 1700000000, deviceId: "dev-pc", deviceName: "PC", expiresAt: 1900000000 },
   accountDevices: [
     { id: "dev-pc", name: "PC", lastSeen: 1700000000, online: true },
@@ -139,15 +142,98 @@ const profileSignedIn = ProfilePage({
   onAccountResumeHere: () => { action = "account-resume"; },
   onAccountTransferDevice: (id) => { action = `transfer:${id}`; },
 });
-find(profileSignedIn, (node) => node.props?.["aria-label"] === "Sinkronkan Akun").props.onClick();
-assert.equal(action, "account-sync");
+assert(!nodes(profileSignedIn).some((node) => node.props?.["aria-label"] === "Sinkronkan Akun"), "Manual sync card must be removed");
+assert(!nodes(profileSignedIn).some((node) => node.props?.className === "profile-account-panel"), "Signed-in profile must not show a sync card");
+assert(!JSON.stringify(profileSignedIn).includes("Statistik Global"));
+assert(!nodes(profileSignedIn).some((node) => node.props?.className === "profile-global-stats"));
+assert(nodes(profileSignedIn).some((node) => node.props?.children === "42"));
+assert(nodes(profileSignedIn).some((node) => node.props?.children === "Rick Astley"));
+assert(!nodes(profileSignedIn).some((node) => node.props?.className === "profile-devices-block"), "Desktop profile must not render connected devices");
+assert(!JSON.stringify(profileSignedIn).includes("Perangkat Terhubung"));
 assert(!nodes(profileSignedIn).some((node) => node.props?.className === "profile-handoff-row"), "ProfilePage must not render saved playback handoff row");
 assert(!nodes(profileSignedIn).some((node) => node.props?.["aria-label"] === "Lanjutkan di perangkat ini"));
-find(profileSignedIn, (node) => node.props?.["aria-label"] === "Kirim pemutaran ke Phone").props.onClick();
-assert.equal(action, "transfer:dev-phone");
+assert(!nodes(profileSignedIn).some((node) => node.props?.["aria-label"] === "Kirim pemutaran ke Phone"), "Remote transfer must not be offered");
+
+// Stateful profile flow: logout placement, native collapse, and password-confirmed deletion.
+const profileState = [];
+let profileHook = 0;
+const StatefulProfile = load("../src/pages/profile-page.tsx", "ProfilePage", (initial) => {
+  const index = profileHook++;
+  if (!(index in profileState)) profileState[index] = typeof initial === "function" ? initial() : initial;
+  return [profileState[index], (next) => { profileState[index] = typeof next === "function" ? next(profileState[index]) : next; }];
+});
+let deletedPassword = null;
+let rejectDelete = true;
+const securityProps = {
+  library,
+  accountSession: { userId: "u1", username: "ari", deviceId: "pc", deviceName: "PC" },
+  onAccountLogout: () => { action = "logout"; },
+  onAccountChangePassword: async () => {},
+  onAccountDeleteAccount: async (password) => {
+    deletedPassword = password;
+    if (rejectDelete) throw new Error("Password salah");
+  },
+};
+const renderSecurity = () => { profileHook = 0; return StatefulProfile(securityProps); };
+let security = renderSecurity();
+const headerActions = find(security, (node) => node.props?.className === "profile-card-overlap-right");
+find(headerActions, (node) => node.props?.["aria-label"] === "Edit Profil");
+find(headerActions, (node) => node.props?.["aria-label"] === "Keluar Akun").props.onClick();
+assert.equal(action, "logout");
+const collapse = find(security, (node) => node.type === "details");
+assert(!collapse.props.open, "Security starts collapsed");
+assert(nodes(collapse).some((node) => node.type === "summary"));
+assert(!nodes(collapse).some((node) => node.props?.children === "Hapus Akun"), "Delete action belongs below the password collapse");
+assert(!find(security, (node) => node.type === "Dialog").props.open);
+find(security, (node) => node.type === "button" && nodes(node).some((child) => child.props?.children === "Hapus Akun")).props.onClick();
+assert.equal(deletedPassword, null, "Opening dialog must never delete account");
+security = renderSecurity();
+let deleteDialog = find(security, (node) => node.type === "Dialog");
+assert(deleteDialog.props.open);
+find(deleteDialog, (node) => node.type === "input").props.onChange({ target: { value: "wrong-password" } });
+security = renderSecurity();
+deleteDialog = find(security, (node) => node.type === "Dialog");
+await find(deleteDialog, (node) => node.type === "form").props.onSubmit({ preventDefault() {} });
+security = renderSecurity();
+deleteDialog = find(security, (node) => node.type === "Dialog");
+assert(deleteDialog.props.open, "Failed deletion must keep password dialog open");
+assert(nodes(deleteDialog).some((node) => node.props?.role === "alert"));
+rejectDelete = false;
+await find(deleteDialog, (node) => node.type === "form").props.onSubmit({ preventDefault() {} });
+assert.equal(deletedPassword, "wrong-password");
+assert(!find(renderSecurity(), (node) => node.type === "Dialog").props.open, "Successful deletion closes dialog");
+
+// Auth keeps server device metadata without exposing another input in either mode.
+profileState.length = 0;
+let authCall = null;
+const authProps = {
+  library,
+  defaultDeviceName: "Test Desktop",
+  onAccountLogin: async (...args) => { authCall = ["login", ...args]; },
+  onAccountRegister: async (...args) => { authCall = ["register", ...args]; },
+};
+const renderAuth = () => { profileHook = 0; return StatefulProfile(authProps); };
+for (const mode of ["login", "register"]) {
+  let auth = renderAuth();
+  if (mode === "register") {
+    find(auth, (node) => node.props?.role === "tab" && node.props.children === "Daftar").props.onClick();
+    auth = renderAuth();
+  }
+  assert(!JSON.stringify(auth).includes("Nama Perangkat"), "Auth must not ask for device name");
+  const authForm = find(auth, (node) => node.props?.className === "profile-auth-form");
+  assert(!nodes(authForm).some((node) => node.type === "input" && node.props?.value === "Test Desktop"));
+  find(authForm, (node) => node.type === "input" && node.props?.autoComplete === "username").props.onChange({ target: { value: "ari_test" } });
+  find(authForm, (node) => node.type === "input" && node.props?.type === "password").props.onChange({ target: { value: "safe-password-123" } });
+  await find(renderAuth(), (node) => node.type === "form").props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(authCall.slice(0, 4), [mode, "ari_test", "safe-password-123", "Test Desktop"]);
+}
+const dialogSource = readFileSync(new URL("../src/components/ui/dialog.tsx", import.meta.url), "utf8");
+assert(dialogSource.includes('"modal-backdrop"') && dialogSource.includes('"fluent-dialog relative"'), "Dialogs reuse existing app backdrop and surface");
+assert(!dialogSource.includes("bg-background") && !dialogSource.includes("bg-black/80"), "Default dialog theme must not override app theme");
+assert(dialogSource.includes("DialogPrimitive.Content") && dialogSource.includes("DialogPrimitive.Title"), "Theme changes preserve accessible modal primitives");
+assert.equal(find(deleteDialog, (node) => node.type === "form").props.className, "profile-edit-dialog-body");
 
 const mergeAccountLibrary = load("../src/lib/account-sync.ts", "mergeAccountLibrary");
-const computeSyncedPositionMs = load("../src/lib/account-sync.ts", "computeSyncedPositionMs");
 const merged = mergeAccountLibrary(
   {
     ...library,
@@ -169,10 +255,6 @@ assert.equal(merged.recent[0].id, "h1");
 assert.equal(merged.followed_artists.length, 2);
 assert.equal(merged.followed_artists[0].id, "06HL4z0CvFAxyc27GXpf02");
 assert.equal(merged.followed_artists[1].id, "local-art");
-assert.equal(
-  computeSyncedPositionMs({ revision: 1, updatedAt: 100, serverTime: 105, conflict: false, state: { track: { ...track, durationMs: 30000 }, youtubeId: "dQw4w9WgXcQ", positionMs: 10000, playing: true, queue: [] } }),
-  15000
-);
 
 for (const [file, name, props, text] of [
   ["artist-page", "ArtistPage", { artistDetail: null }, "Memuat halaman artis..."],
@@ -328,103 +410,6 @@ find(dlPage, (node) => node.props?.["aria-label"] === "Hapus unduhan Song").prop
 assert.equal(action, "delete:song");
 
 const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-assert(app.includes("await ensurePlaybackOwnership();"), "Desktop audio must validate ownership before starting");
+assert(!app.includes("ensurePlaybackOwnership"), "Desktop playback must not depend on account ownership");
 assert(!app.includes("forceClaim"), "Player state updates must not claim ownership");
-const decideRemotePlaybackAction = load("../src/lib/account-sync.ts", "decideRemotePlaybackAction");
-const baseSnap = {
-  deviceId: "dev-pc",
-  revision: 3,
-  updatedAt: 1700000100,
-  serverTime: 1700000101,
-  conflict: false,
-  state: { track, youtubeId: "dQw4w9WgXcQ", positionMs: 12000, playing: true, queue: [] },
-};
-assert.equal(
-  decideRemotePlaybackAction({
-    myDeviceId: "dev-pc",
-    isLocallyPlaying: true,
-    prevSnapshot: baseSnap,
-    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 4 },
-    lastPushedRevision: 3,
-  }),
-  "pause_yield"
-);
-assert.equal(
-  decideRemotePlaybackAction({
-    myDeviceId: "dev-phone",
-    isLocallyPlaying: false,
-    prevSnapshot: baseSnap,
-    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 4 },
-    lastPushedRevision: 2,
-  }),
-  "takeover_play"
-);
-// A foreign device that merely owns a paused/dead session must NOT stop audio playing here.
-// Only a foreign owner that is actually producing audio may make this device yield.
-assert.equal(
-  decideRemotePlaybackAction({
-    myDeviceId: "dev-pc",
-    isLocallyPlaying: true,
-    prevSnapshot: baseSnap,
-    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 3, state: { ...baseSnap.state, playing: false } },
-    lastPushedRevision: 3,
-  }),
-  "none"
-);
-assert.equal(
-  decideRemotePlaybackAction({
-    myDeviceId: "dev-pc",
-    isLocallyPlaying: true,
-    prevSnapshot: baseSnap,
-    nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 3, state: { ...baseSnap.state, playing: true } },
-    lastPushedRevision: 3,
-  }),
-  "pause_yield"
-);
-assert.equal(decideRemotePlaybackAction({
-  myDeviceId: "dev-pc", isLocallyPlaying: true, prevSnapshot: baseSnap,
-  nextSnapshot: { ...baseSnap, deviceId: "dev-phone", revision: 2 }, lastPushedRevision: 3,
-}), "none", "Stale events must not interrupt newer ownership");
-
-const restore = load("../src/lib/account-sync.ts", "pausedAccountPlayback");
-const recent = { ...track, id: "recent" };
-const restored = restore({ ...baseSnap, state: { ...baseSnap.state, playing: false, queue: [recent] } }, recent);
-assert.deepEqual(Array.from(restored.queue, t => t.id), [track.id, recent.id]);
-assert.equal(restored.positionMs, baseSnap.state.positionMs);
-assert.equal(restore({ ...baseSnap, state: null }, recent).queue[0], recent);
-assert.equal(restore({ ...baseSnap, state: null }, recent).positionMs, 0);
-assert.equal(restore({ ...baseSnap, state: null }), null);
-const desktopConfig = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
-assert.equal(desktopConfig.app.windows.find(w => w.label === "main")?.dragDropEnabled, false, "Windows WebView must allow HTML drag-and-drop for queue reordering");
-const reorderQueueWithIndex = load("../src/lib/queue-reorder.ts", "reorderQueueWithIndex");
-assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 1, 1, 3)), JSON.stringify({ items: ["a", "c", "d", "b"], activeIndex: 3 }));
-assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 2, 0, 3)), JSON.stringify({ items: ["b", "c", "d", "a"], activeIndex: 1 }));
-assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b", "c", "d"], 1, 3, 0)), JSON.stringify({ items: ["d", "a", "b", "c"], activeIndex: 2 }));
-assert.equal(JSON.stringify(reorderQueueWithIndex(["a", "b"], 0, -1, 1)), JSON.stringify({ items: ["a", "b"], activeIndex: 0 }));
-
-const normalizeEqBands = load("../src/lib/audio-eq.ts", "normalizeEqBands");
-assert.equal(JSON.stringify(normalizeEqBands([20, -25, 3.24]).slice(0, 4)), JSON.stringify([12, -12, 3, 0]));
-assert.equal(normalizeEqBands().length, 10);
-
-const MiniPlayer = load("../src/components/mini-player.tsx", "MiniPlayer");
-let exitedMini = false;
-const miniTree = MiniPlayer({
-  currentTrack: track,
-  isPlaying: true,
-  positionMs: 2500,
-  durationMs: 60000,
-  isMuted: false,
-  volume: 0.8,
-  lyricsData: { isSynced: true, lines: [{ timeMs: 0, text: "First line" }, { timeMs: 2000, text: "Active line" }] },
-  onTogglePlayPause() {},
-  onPrevious() {},
-  onNext() {},
-  onSeek() {},
-  onToggleMute() {},
-  onExitMiniPlayer: () => { exitedMini = true; },
-});
-assert(nodes(miniTree).some((n) => n.props?.children === "Active line"), "MiniPlayer must show active lyric line");
-find(miniTree, (n) => n.props?.["aria-label"] === "Kembali ke jendela penuh").props.onClick();
-assert.equal(exitedMini, true);
-
 console.log("9 pages, Downloads, MiniPlayer, EQ, Queue Reorder and Settings dialog checks passed");

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -22,7 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 /**
  * Dialogs launched from the navigation drawer ("New playlist" and "Import from Spotify").
@@ -36,10 +34,10 @@ internal fun CreatePlaylistDialog(
     onDismiss: () -> Unit,
     onCreate: (String) -> Unit
 ) {
-    AlertDialog(
+    BlexsyDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.dialog_create_crate_title), style = BlexsyTypography.SectionTitle.copy(fontSize = 19.sp)) },
-        text = {
+        title = stringResource(R.string.dialog_create_crate_title),
+        content = {
             OutlinedTextField(
                 value = name,
                 onValueChange = onNameChange,
@@ -65,9 +63,7 @@ internal fun CreatePlaylistDialog(
             TextButton(onClick = onDismiss) {
                 Text(stringResource(R.string.dialog_create_crate_dismiss), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-        },
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(12.dp)
+        }
     )
 }
 
@@ -81,10 +77,10 @@ internal fun ImportSpotifyDialog(
     onImport: (String) -> Unit,
     onInvalidInput: () -> Unit
 ) {
-    AlertDialog(
+    BlexsyDialog(
         onDismissRequest = { if (!isImporting) onDismiss() },
-        title = { Text(stringResource(R.string.dialog_port_crate_title), style = BlexsyTypography.SectionTitle.copy(fontSize = 19.sp)) },
-        text = {
+        title = stringResource(R.string.dialog_port_crate_title),
+        content = {
             Column {
                 Text(
                     text = stringResource(R.string.dialog_port_crate_desc),
@@ -137,9 +133,7 @@ internal fun ImportSpotifyDialog(
             ) {
                 Text(stringResource(R.string.dialog_port_crate_cancel), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-        },
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(12.dp)
+        }
     )
 }
 

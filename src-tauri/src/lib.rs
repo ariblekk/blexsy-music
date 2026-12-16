@@ -209,9 +209,8 @@ fn write_json_file<T: serde::Serialize>(path: &PathBuf, data: &T) -> Result<(), 
 #[tauri::command]
 async fn get_home_feed(state: tauri::State<'_, AppState>) -> Result<HomeFeedData, String> {
     let sp = state.spotify.clone();
-    let yt = state.innertube.clone();
 
-    let (chart_res, sections) = tokio::join!(sp.get_charts("id"), yt.get_home_sections());
+    let (chart_res, sections) = tokio::join!(sp.get_charts("id"), sp.get_dynamic_sections());
     let chart_feed = chart_res.unwrap_or_default();
 
     Ok(HomeFeedData {
@@ -1359,6 +1358,17 @@ async fn account_delete_avatar(
 }
 
 #[tauri::command]
+async fn account_get_avatar(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let Some(sess) = current_session_snapshot(&state) else {
+        return Err("Belum masuk ke akun.".into());
+    };
+    let (mime, bytes) =
+        handle_account_result(&state, state.account.get_avatar(&sess.token).await)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
+}
+
+#[tauri::command]
 async fn account_change_password(
     state: tauri::State<'_, AppState>,
     current_password: String,
@@ -1746,94 +1756,6 @@ async fn account_revoke_device(
     Ok(())
 }
 
-#[tauri::command]
-async fn account_get_player(
-    state: tauri::State<'_, AppState>,
-) -> Result<AccountPlayerSnapshot, String> {
-    let Some(sess) = current_session_snapshot(&state) else {
-        return Err("Belum masuk ke akun.".into());
-    };
-    let res = state.account.get_player(&sess.token).await;
-    handle_account_result(&state, res)
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn account_push_player(
-    state: tauri::State<'_, AppState>,
-    revision: i64,
-    track: Track,
-    youtube_id: String,
-    position_ms: i64,
-    playing: bool,
-    queue: Vec<Track>,
-    volume: Option<f64>,
-    shuffle: Option<bool>,
-    repeat: Option<String>,
-    radio_seed: Option<Track>,
-) -> Result<AccountPlayerSnapshot, String> {
-    let Some(sess) = current_session_snapshot(&state) else {
-        return Err("Belum masuk ke akun.".into());
-    };
-    let res = state
-        .account
-        .push_player(
-            &sess.token,
-            revision,
-            &track,
-            &youtube_id,
-            position_ms,
-            playing,
-            &queue,
-            volume.unwrap_or(1.0),
-            shuffle.unwrap_or(false),
-            repeat.as_deref().unwrap_or("off"),
-            radio_seed.as_ref(),
-        )
-        .await;
-    handle_account_result(&state, res)
-}
-
-#[tauri::command]
-async fn account_remote_edit(
-    state: tauri::State<'_, AppState>,
-    revision: i64,
-    device_id: String,
-    queue: Option<Vec<Track>>,
-    radio_seed: Option<Track>,
-) -> Result<AccountPlayerSnapshot, String> {
-    let sess = current_session_snapshot(&state).ok_or("Belum masuk ke akun.")?;
-    state.account.remote_edit(&sess.token, revision, &device_id, queue.as_deref(), radio_seed.as_ref()).await
-}
-
-#[tauri::command]
-async fn account_set_playing(state: tauri::State<'_, AppState>, revision: i64, device_id: String, playing: bool) -> Result<AccountPlayerSnapshot, String> {
-    let sess = current_session_snapshot(&state).ok_or("Belum masuk ke akun.")?;
-    state.account.set_playing(&sess.token, revision, &device_id, playing).await
-}
-
-#[tauri::command]
-async fn account_select_track(state: tauri::State<'_, AppState>, revision: i64, device_id: String, track: Track, queue: Vec<Track>) -> Result<AccountPlayerSnapshot, String> {
-    let sess = current_session_snapshot(&state).ok_or("Belum masuk ke akun.")?;
-    state.account.select_track(&sess.token, revision, &device_id, &track, &queue).await
-}
-
-#[tauri::command]
-async fn account_transfer_device(
-    state: tauri::State<'_, AppState>,
-    revision: i64,
-    device_id: String,
-) -> Result<AccountPlayerSnapshot, String> {
-    let Some(sess) = current_session_snapshot(&state) else {
-        return Err("Belum masuk ke akun.".into());
-    };
-    let res = state
-        .account
-        .transfer_device(&sess.token, revision, &device_id)
-        .await;
-    handle_account_result(&state, res)
-}
-
 pub fn run() {
     let data_dir = resolve_data_dir();
     let settings_path = data_dir.join("desktop_settings.json");
@@ -2004,6 +1926,7 @@ pub fn run() {
             account_update_profile,
             account_upload_avatar,
             account_delete_avatar,
+            account_get_avatar,
             account_change_password,
             account_delete_account,
             account_register,
@@ -2029,12 +1952,6 @@ pub fn run() {
             account_get_devices,
             account_rename_device,
             account_revoke_device,
-            account_get_player,
-            account_push_player,
-            account_select_track,
-            account_set_playing,
-            account_remote_edit,
-            account_transfer_device,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Blexsy Tauri application");

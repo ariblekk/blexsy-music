@@ -625,7 +625,9 @@ impl InnerTubeClient {
     ) -> RadioBatchResult {
         let video_id = if let Some(yt) = seed.youtube_id.as_ref().filter(|s| s.len() == 11) {
             yt.clone()
-        } else if seed.id.len() == 11 && !seed.id.contains('-') {
+        } else if seed.id.len() == 11
+            && seed.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
             seed.id.clone()
         } else {
             match self.find_best_video_id(seed).await {

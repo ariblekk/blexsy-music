@@ -1,6 +1,6 @@
 [package]
 name = "blexsy-desktop"
-version = "1.0.9"
+version = "1.0.10"
 description = "Blexsy Music Desktop Player"
 authors = ["Blek Creative Tech"]
 edition = "2021"

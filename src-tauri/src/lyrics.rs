@@ -1,4 +1,5 @@
 use crate::models::{LyricLine, LyricWord, LyricsResult, Track};
+use crate::spotify::is_spotify_catalog_id;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
@@ -21,11 +22,27 @@ impl LyricsClient {
     }
 
     pub async fn fetch_lyrics(&self, track: &Track) -> Result<LyricsResult, String> {
-        if track.id.len() != 22 || !track.id.bytes().all(|c| c.is_ascii_alphanumeric()) {
-            return Ok(build_lyrics_result("", "spotifree-rs"));
-        }
-        let response = self.http
-            .get(format!("https://blexsy.blek.my.id/v1/track/{}/lyrics", track.id))
+        let request = if is_spotify_catalog_id(&track.id) {
+            self.http.get(format!(
+                "https://blexsy.blek.my.id/v1/track/{}/lyrics", track.id
+            ))
+        } else {
+            let mut query = vec![
+                ("title", track.title.trim().to_string()),
+                ("artist", track.artist.trim().to_string()),
+            ];
+            if !track.album.trim().is_empty() {
+                query.push(("album", track.album.trim().to_string()));
+            }
+            if let Some(seconds) = track.duration_ms
+                .map(|ms| ms / 1000)
+                .filter(|s| (1..=86400).contains(s))
+            {
+                query.push(("duration_secs", seconds.to_string()));
+            }
+            self.http.get("https://blexsy.blek.my.id/v1/lyrics").query(&query)
+        };
+        let response = request
             .timeout(std::time::Duration::from_secs(20))
             .send().await.map_err(|e| format!("Gagal memuat lirik: {e}"))?;
         let status = response.status();
@@ -35,6 +52,7 @@ impl LyricsClient {
         let payload = response.json::<Value>().await.map_err(|e| format!("Invalid lyrics response: {e}"))?;
         parse_backend_lyrics(&payload)
     }
+
     pub async fn translate_lines(&self, lines: Vec<String>) -> Vec<String> {
         if lines.is_empty() {
             return Vec::new();

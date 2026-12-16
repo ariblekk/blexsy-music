@@ -1,5 +1,5 @@
 use crate::models::{
-    AccountDevice, AccountPlayerSnapshot, AccountPlayerState, AccountSessionView, AccountSseEvent,
+    AccountDevice, AccountSessionView, AccountSseEvent,
     AccountStats, AccountSyncPayload, AccountTopArtist, AccountTopTrack, AlbumSummary,
     ArtistSummary, Playlist, Track,
 };
@@ -506,77 +506,12 @@ fn parse_profile_value(val: &Value, fallback_username: &str) -> AccountProfileDa
     }
 }
 
-pub fn parse_player_snapshot(v: &Value) -> AccountPlayerSnapshot {
-    let device_id = v
-        .get("device_id")
-        .and_then(value_to_string)
-        .filter(|s| !s.is_empty());
-    let revision = v.get("revision").and_then(|r| r.as_i64()).unwrap_or(0);
-    let updated_at = v.get("updated_at").and_then(|u| u.as_i64()).unwrap_or(0);
-    let server_time = v.get("server_time").and_then(|s| s.as_i64()).unwrap_or(0);
-
-    let state = v.get("state").and_then(|st| {
-        let track = st.get("track").and_then(snapshot_to_track)?;
-        let youtube_id = st
-            .get("youtube_id")
-            .and_then(|y| y.as_str())
-            .unwrap_or("")
-            .to_string();
-        let position_ms = st.get("position_ms").and_then(|p| p.as_i64()).unwrap_or(0);
-        let playing = st.get("playing").and_then(|p| p.as_bool()).unwrap_or(false);
-        let queue = st
-            .get("queue")
-            .and_then(|q| q.as_array())
-            .map(|arr| arr.iter().filter_map(snapshot_to_track).collect())
-            .unwrap_or_default();
-        let volume = st
-            .get("volume")
-            .and_then(|x| x.as_f64())
-            .map(|x| x.clamp(0.0, 1.0))
-            .unwrap_or(1.0);
-        let shuffle = st.get("shuffle").and_then(|x| x.as_bool()).unwrap_or(false);
-        let repeat = match st.get("repeat").and_then(|x| x.as_str()) {
-            Some("track") => "track".to_string(),
-            Some("context") => "context".to_string(),
-            _ => "off".to_string(),
-        };
-        Some(AccountPlayerState {
-            selection: st["selection"].as_bool().unwrap_or(false),
-            transport: st["transport"].as_bool().unwrap_or(false),
-            remote_queue: st["remote_queue"].as_bool().unwrap_or(false),
-            remote_radio: st["remote_radio"].as_bool().unwrap_or(false),
-            radio_enabled: st["radio_enabled"].as_bool().unwrap_or(false),
-            radio_seed: st.get("radio_seed").and_then(snapshot_to_track),
-            track,
-            youtube_id,
-            position_ms,
-            playing,
-            queue,
-            volume,
-            shuffle,
-            repeat,
-        })
-    });
-
-    AccountPlayerSnapshot {
-        device_id,
-        revision,
-        state,
-        updated_at,
-        server_time,
-        conflict: false,
-    }
-}
-
 pub fn parse_sse_frame(event_name: &str, data_str: &str) -> AccountSseEvent {
     let val = serde_json::from_str::<Value>(data_str).unwrap_or_else(|_| json!({}));
-    let player = val
-        .get("player")
-        .filter(|p| p.is_object())
-        .map(parse_player_snapshot);
+    let player_revision = val.get("player").and_then(|p| p.get("revision")).and_then(Value::as_i64);
     AccountSseEvent {
         event: event_name.to_string(),
-        player,
+        player_revision,
     }
 }
 
@@ -899,6 +834,43 @@ impl AccountClient {
             return Err(Self::err_message(status, &val));
         }
         Ok(parse_profile_value(&val, ""))
+    }
+
+    pub async fn get_avatar(&self, token: &str) -> Result<(String, Vec<u8>), String> {
+        let url = format!("{BASE_URL}/v1/me/avatar");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal mengunduh avatar: {e}"))?;
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err("UNAUTHORIZED".into());
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err("Avatar tidak ditemukan.".into());
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}));
+            return Err(Self::err_message(status, &val));
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Gagal membaca avatar: {e}"))?;
+        if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+            return Err("Ukuran avatar tidak valid.".into());
+        }
+        Ok((mime, bytes.to_vec()))
     }
 
     pub async fn change_password(
@@ -1627,149 +1599,6 @@ impl AccountClient {
         Ok(())
     }
 
-    pub async fn get_player(&self, token: &str) -> Result<AccountPlayerSnapshot, String> {
-        let (status, val) = self
-            .request_json(Method::GET, "/v1/me/player", Some(token), None)
-            .await?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err("UNAUTHORIZED".into());
-        }
-        if !status.is_success() {
-            return Err(Self::err_message(status, &val));
-        }
-        Ok(parse_player_snapshot(&val))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn push_player(
-        &self,
-        token: &str,
-        revision: i64,
-        track: &Track,
-        youtube_id: &str,
-        position_ms: i64,
-        playing: bool,
-        queue: &[Track],
-        volume: f64,
-        shuffle: bool,
-        repeat: &str,
-        radio_seed: Option<&Track>,
-    ) -> Result<AccountPlayerSnapshot, String> {
-        let Some(track_snap) = track_to_snapshot(track) else {
-            return Err("Lagu tidak memiliki ID Spotify atau YouTube yang valid.".into());
-        };
-        if !is_youtube_video_id(youtube_id) {
-            return Err("ID YouTube tidak valid untuk sinkronisasi pemutar.".into());
-        }
-        let queue_snaps: Vec<Value> = queue
-            .iter()
-            .filter_map(track_to_snapshot)
-            .take(100)
-            .collect();
-        let clamped_pos = position_ms.clamp(0, 86_400_000);
-        let clamped_vol = volume.clamp(0.0, 1.0);
-        let clean_repeat = match repeat {
-            "track" => "track",
-            "context" => "context",
-            _ => "off",
-        };
-        let (status, val) = self
-            .request_json(
-                Method::PUT,
-                "/v1/me/player",
-                Some(token),
-                Some(json!({
-                    "revision": revision,
-                    "state": {
-                        "track": track_snap,
-                        "youtube_id": youtube_id,
-                        "position_ms": clamped_pos,
-                        "playing": playing,
-                        "queue": queue_snaps,
-                        "volume": clamped_vol,
-                        "shuffle": shuffle,
-                        "repeat": clean_repeat,
-                        "radio_enabled": radio_seed.is_some(),
-                        "radio_seed": radio_seed.and_then(track_to_snapshot),
-                    }
-                })),
-            )
-            .await?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err("UNAUTHORIZED".into());
-        }
-        if status == StatusCode::CONFLICT {
-            let mut snap = self.get_player(token).await?;
-            snap.conflict = true;
-            return Ok(snap);
-        }
-        if !status.is_success() {
-            return Err(Self::err_message(status, &val));
-        }
-        Ok(parse_player_snapshot(&val))
-    }
-
-    pub async fn remote_edit(
-        &self,
-        token: &str,
-        revision: i64,
-        device: &str,
-        queue: Option<&[Track]>,
-        radio_seed: Option<&Track>,
-    ) -> Result<AccountPlayerSnapshot, String> {
-        let mut body = json!({ "revision": revision, "device_id": device });
-        if let Some(queue) = queue { body["queue"] = json!(queue.iter().filter_map(track_to_snapshot).collect::<Vec<_>>()); }
-        if let Some(seed) = radio_seed { body["radio_seed"] = track_to_snapshot(seed).ok_or("Lagu radio tidak valid")?; }
-        let (status, val) = self.request_json(Method::PUT, "/v1/me/player/remote", Some(token), Some(body)).await?;
-        if !status.is_success() { return Err(Self::err_message(status, &val)); }
-        Ok(parse_player_snapshot(&val))
-    }
-
-    pub async fn set_playing(&self, token: &str, revision: i64, device: &str, playing: bool) -> Result<AccountPlayerSnapshot, String> {
-        let (status, val) = self.request_json(Method::PUT, "/v1/me/player/playing", Some(token), Some(json!({"revision":revision,"device_id":device,"playing":playing}))).await?;
-        if !status.is_success() { return Err(Self::err_message(status, &val)); }
-        Ok(parse_player_snapshot(&val))
-    }
-
-    pub async fn select_track(&self, token: &str, revision: i64, device: &str, track: &Track, queue: &[Track]) -> Result<AccountPlayerSnapshot, String> {
-        let song = track_to_snapshot(track).ok_or("Lagu tidak valid")?;
-        let queue: Vec<_> = queue.iter().filter_map(track_to_snapshot).take(100).collect();
-        let (status, val) = self.request_json(Method::PUT, "/v1/me/player/selection", Some(token), Some(json!({"revision":revision,"device_id":device,"track":song,"queue":queue}))).await?;
-        if !status.is_success() { return Err(Self::err_message(status, &val)); }
-        Ok(parse_player_snapshot(&val))
-    }
-
-    pub async fn transfer_device(
-        &self,
-        token: &str,
-        revision: i64,
-        device_id: &str,
-    ) -> Result<AccountPlayerSnapshot, String> {
-        let (status, val) = self
-            .request_json(
-                Method::PUT,
-                "/v1/me/player/device",
-                Some(token),
-                Some(json!({
-                    "revision": revision,
-                    "device_id": device_id,
-                })),
-            )
-            .await?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err("UNAUTHORIZED".into());
-        }
-        if status == StatusCode::CONFLICT {
-            let mut snap = self.get_player(token).await?;
-            snap.conflict = true;
-            return Ok(snap);
-        }
-        if !status.is_success() {
-            return Err(Self::err_message(status, &val));
-        }
-        Ok(parse_player_snapshot(&val))
-    }
-
     /// Streams `GET /v1/me/events` SSE frames until disconnect or revocation.
     /// Returns `Ok(true)` if the session was revoked (`401` or `revoked` event), `Ok(false)` on transient close.
     pub async fn stream_events_once<F>(&self, token: &str, mut on_event: F) -> Result<bool, String>
@@ -1788,7 +1617,7 @@ impl AccountClient {
         if resp.status() == StatusCode::UNAUTHORIZED {
             on_event(AccountSseEvent {
                 event: "revoked".into(),
-                player: None,
+                player_revision: None,
             });
             return Ok(true);
         }
@@ -1915,7 +1744,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_player_snapshot_sse_and_albums() {
+    fn parses_sse_revision_and_albums() {
         let active = json!({
             "device_id": "dev-1",
             "revision": 4,
@@ -1939,14 +1768,6 @@ mod tests {
             "updated_at": 1795900010,
             "server_time": 1795900012
         });
-        let parsed = parse_player_snapshot(&active);
-        assert_eq!(parsed.device_id.as_deref(), Some("dev-1"));
-        assert_eq!(parsed.revision, 4);
-        let st = parsed.state.expect("player state");
-        assert_eq!(st.volume, 0.65);
-        assert!(st.shuffle);
-        assert_eq!(st.repeat, "track");
-
         let sse = parse_sse_frame(
             "change",
             &json!({
@@ -1956,7 +1777,7 @@ mod tests {
             .to_string(),
         );
         assert_eq!(sse.event, "change");
-        assert_eq!(sse.player.as_ref().map(|p| p.revision), Some(4));
+        assert_eq!(sse.player_revision, Some(4));
 
         let alb = AlbumSummary {
             id: "23NgAzXBCwZdtwBn5hQzD5".into(),
