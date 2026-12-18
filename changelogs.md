@@ -14,8 +14,6 @@ Format berkas mengikuti prinsip [Keep a Changelog](https://keepachangelog.com/id
 - **Backend Tetap Digunakan**: Login, profil, pengelolaan sesi perangkat, sinkronisasi koleksi/riwayat, katalog, radio, dan lirik tetap memakai backend. Server tidak diubah.
 - **Pemulihan Lokal**: Desktop memakai snapshot perangkat sendiri; Android tidak mengambil sesi pemutar perangkat lain.
 
-> Penghapusan remote bukan perbaikan resolver audio Android; kegagalan resolve stream masih perlu ditangani terpisah.
-
 ---
 
 ## [1.0.9] - 2026-12-09
